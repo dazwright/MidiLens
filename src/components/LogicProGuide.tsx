@@ -1,10 +1,22 @@
+/**
+ * @file LogicProGuide.tsx
+ * @description Interactive build, code-signing, and DAW installation guide for
+ * compiling MidiLens as a macOS Audio Unit (Logic Pro MIDI FX) / VST3 or
+ * Windows VST3 / Standalone executable, plus a summary of its real-time audio
+ * thread safety guarantees.
+ */
 import React, { useState } from 'react';
 import { Terminal, ShieldCheck, CheckCircle2, Copy, Check, AlertTriangle, Cpu, Music2, Apple, Monitor, Package, FileCode } from 'lucide-react';
 
+/**
+ * Renders OS-specific terminal commands (macOS / Windows) with one-click copy
+ * buttons and a real-time safety audit overview for the JUCE backend.
+ */
 export const LogicProGuide: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [platform, setPlatform] = useState<'mac' | 'win'>('mac');
 
+  /** Copies a build/install shell command and shows brief confirmation feedback. */
   const copyCommand = (id: string, text: string) => {
     navigator.clipboard.writeText(text);
     setCopiedId(id);

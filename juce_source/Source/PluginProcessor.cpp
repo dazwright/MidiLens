@@ -1,8 +1,15 @@
+/**
+ * @file PluginProcessor.cpp
+ * @brief Implementation of `MidiPreviewerAudioProcessor`: sample-accurate MIDI
+ * playback engine, lock-free sequence exchange with deferred message-thread
+ * deallocation, active-note safety flushing, DAW state serialization, and the
+ * process-wide streaming JSON library cache (`shared_library.json`).
+ */
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include <algorithm>
 #include <cmath>
-#include <random>
+#include <cstdio>
 #include <unordered_set>
 
 namespace MidiPreviewer
@@ -257,6 +264,15 @@ std::vector<int> MidiPreviewerAudioProcessor::getActivePitches() const
     return pitches;
 }
 
+/**
+ * Real-time audio callback (runs on the DAW's high-priority audio thread).
+ * Never allocates heap memory or blocks on locks:
+ *  1. Reads host BPM, time signature, and playhead position from `AudioPlayHead`.
+ *  2. Drains pending GUI commands and performs a try-lock sequence pointer swap.
+ *  3. Advances one-shot preview audition notes even while transport is stopped.
+ *  4. Computes the current `[startPpq, endPpq)` block window (handling loop wraps)
+ *     and emits transformed Note-On / Note-Off events at exact sample offsets.
+ */
 void MidiPreviewerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     const int numSamples = std::max(1, buffer.getNumSamples() > 0 ? buffer.getNumSamples() : getBlockSize());
@@ -562,221 +578,10 @@ juce::Array<juce::File> MidiPreviewerAudioProcessor::scanFolderForMidiFiles(cons
     return results;
 }
 
-void MidiPreviewerAudioProcessor::quantizeTiming(double gridPpq)
-{
-    auto snap = getSequenceSnapshot();
-    if (snap == nullptr) return;
-
-    auto updated = std::make_shared<SequenceSnapshot>(*snap);
-    for (auto& ev : updated->events)
-    {
-        ev.ppqPosition = std::round(ev.ppqPosition / gridPpq) * gridPpq;
-        ev.ppqDuration = std::max(gridPpq, std::round(ev.ppqDuration / gridPpq) * gridPpq);
-    }
-    setSequenceSnapshot(updated, false);
-}
-
-void MidiPreviewerAudioProcessor::quantizeScale(int rootPitch, MusicalScale scale)
-{
-    auto snap = getSequenceSnapshot();
-    if (snap == nullptr || scale == MusicalScale::Chromatic) return;
-
-    auto updated = std::make_shared<SequenceSnapshot>(*snap);
-    PianoRollComponent helper;
-    helper.setScale(rootPitch, scale, true);
-
-    for (auto& ev : updated->events)
-    {
-        if (ev.message.isNoteOn())
-        {
-            int noteNum = ev.message.getNoteNumber();
-            int snapped = helper.snapPitchToActiveScale(noteNum);
-            ev.message = juce::MidiMessage::noteOn(ev.message.getChannel(), snapped, ev.message.getFloatVelocity());
-        }
-    }
-    setSequenceSnapshot(updated, false);
-}
-
-void MidiPreviewerAudioProcessor::humanizeVelocity(int rangeDelta)
-{
-    auto snap = getSequenceSnapshot();
-    if (snap == nullptr) return;
-
-    auto updated = std::make_shared<SequenceSnapshot>(*snap);
-    std::mt19937 rng(1337);
-    std::uniform_real_distribution<float> dist(-rangeDelta / 127.0f, rangeDelta / 127.0f);
-
-    for (auto& ev : updated->events)
-    {
-        if (ev.message.isNoteOn())
-        {
-            float vel = ev.message.getFloatVelocity();
-            float newVel = juce::jlimit(0.05f, 1.0f, vel + dist(rng));
-            ev.message = juce::MidiMessage::noteOn(ev.message.getChannel(), ev.message.getNoteNumber(), newVel);
-        }
-    }
-    setSequenceSnapshot(updated, false);
-}
-
-void MidiPreviewerAudioProcessor::humanizeTiming(double maxDeltaPpq)
-{
-    auto snap = getSequenceSnapshot();
-    if (snap == nullptr) return;
-
-    auto updated = std::make_shared<SequenceSnapshot>(*snap);
-    std::mt19937 rng(42);
-    std::uniform_real_distribution<double> dist(-maxDeltaPpq, maxDeltaPpq);
-
-    for (auto& ev : updated->events)
-    {
-        ev.ppqPosition = std::max(0.0, ev.ppqPosition + dist(rng));
-    }
-    setSequenceSnapshot(updated, false);
-}
-
-void MidiPreviewerAudioProcessor::harmonizeNotes(int semitoneInterval)
-{
-    auto snap = getSequenceSnapshot();
-    if (snap == nullptr) return;
-
-    auto updated = std::make_shared<SequenceSnapshot>(*snap);
-    for (auto& ev : updated->events)
-    {
-        if (ev.message.isNoteOn())
-        {
-            int targetPitch = juce::jlimit(0, 127, ev.message.getNoteNumber() + semitoneInterval);
-            ev.message = juce::MidiMessage::noteOn(ev.message.getChannel(), targetPitch, ev.message.getFloatVelocity());
-        }
-    }
-
-    setSequenceSnapshot(updated, false);
-}
-
-void MidiPreviewerAudioProcessor::setSequenceLength(double newTotalPpq)
-{
-    auto snap = getSequenceSnapshot();
-    if (snap == nullptr) return;
-
-    auto updated = std::make_shared<SequenceSnapshot>(*snap);
-    updated->totalLengthPpq = std::max(1.0, newTotalPpq);
-    setSequenceSnapshot(updated, false);
-}
-
 void MidiPreviewerAudioProcessor::setLoopRangePpq(double startPpq, double endPpq)
 {
     loopStartPpq.store(std::max(0.0, startPpq), std::memory_order_relaxed);
     loopEndPpq.store(endPpq, std::memory_order_relaxed);
-}
-
-void MidiPreviewerAudioProcessor::loadMidiSequenceFromFile(const juce::File& midiFile)
-{
-    if (!midiFile.existsAsFile())
-        return;
-
-    juce::FileInputStream inputStream(midiFile);
-    if (!inputStream.openedOk())
-        return;
-
-    juce::MidiFile parsedFile;
-    if (!parsedFile.readFrom(inputStream))
-        return;
-
-    parsedFile.convertTimestampTicksToSeconds();
-
-    auto snapshot = std::make_shared<SequenceSnapshot>();
-    snapshot->sequenceName = midiFile.getFileNameWithoutExtension();
-    snapshot->nativeBpm = 120.0;
-    snapshot->timeSigNumerator = 4;
-    snapshot->timeSigDenominator = 4;
-
-    juce::MidiMessageSequence combinedSequence;
-    for (int t = 0; t < parsedFile.getNumTracks(); ++t)
-    {
-        if (const auto* track = parsedFile.getTrack(t))
-            combinedSequence.addSequence(*track, 0.0);
-    }
-
-    combinedSequence.updateMatchedPairs();
-    combinedSequence.sort();
-
-    for (int i = 0; i < combinedSequence.getNumEvents(); ++i)
-    {
-        const auto& msg = combinedSequence.getEventPointer(i)->message;
-        if (msg.isTempoMetaEvent())
-        {
-            snapshot->nativeBpm = 60.0 / msg.getTempoSecondsPerQuarterNote();
-            break;
-        }
-        if (msg.isTimeSignatureMetaEvent())
-        {
-            msg.getTimeSignatureInfo(snapshot->timeSigNumerator, snapshot->timeSigDenominator);
-        }
-    }
-
-    double secondsPerQuarter = 60.0 / snapshot->nativeBpm;
-
-    struct OpenNote
-    {
-        double startSec;
-        float velocity;
-        int noteId;
-    };
-    std::array<std::array<std::vector<OpenNote>, 128>, 16> openNotes;
-    int nextId = 1;
-
-    for (int i = 0; i < combinedSequence.getNumEvents(); ++i)
-    {
-        const auto& msg = combinedSequence.getEventPointer(i)->message;
-        int ch = juce::jlimit(1, 16, msg.getChannel()) - 1;
-
-        if (msg.isNoteOn())
-        {
-            int noteNum = msg.getNoteNumber();
-            openNotes[static_cast<size_t>(ch)][static_cast<size_t>(noteNum)].push_back({
-                msg.getTimeStamp(),
-                msg.getFloatVelocity(),
-                nextId++
-            });
-        }
-        else if (msg.isNoteOff())
-        {
-            int noteNum = msg.getNoteNumber();
-            auto& list = openNotes[static_cast<size_t>(ch)][static_cast<size_t>(noteNum)];
-            if (!list.empty())
-            {
-                auto startInfo = list.front();
-                list.erase(list.begin());
-
-                double startSec = startInfo.startSec;
-                double endSec = std::max(startSec + 0.05, msg.getTimeStamp());
-
-                PlaybackEvent ev;
-                ev.ppqPosition = startSec / secondsPerQuarter;
-                ev.ppqDuration = (endSec - startSec) / secondsPerQuarter;
-                ev.message = juce::MidiMessage::noteOn(ch + 1, noteNum, startInfo.velocity);
-                ev.noteId = startInfo.noteId;
-
-                snapshot->events.push_back(ev);
-            }
-        }
-    }
-
-    double maxPpq = 4.0;
-    for (const auto& ev : snapshot->events)
-    {
-        maxPpq = std::max(maxPpq, ev.ppqPosition + ev.ppqDuration);
-    }
-    double barPpq = static_cast<double>(snapshot->timeSigNumerator) * (4.0 / snapshot->timeSigDenominator);
-    snapshot->totalLengthPpq = std::ceil(maxPpq / barPpq) * barPpq;
-
-    KeyDetector detector;
-    auto keyResult = detector.analyze(combinedSequence);
-    snapshot->detectedKeyName = keyResult.keyName;
-    snapshot->detectedRootPitch = keyResult.rootPitch;
-    snapshot->detectedIsMinor = keyResult.isMinor;
-    snapshot->keyConfidence = keyResult.confidence;
-
-    setSequenceSnapshot(snapshot, true);
 }
 
 void MidiPreviewerAudioProcessor::setSequenceSnapshot(std::shared_ptr<const SequenceSnapshot> newSnapshot, bool resetPlayhead)
@@ -818,12 +623,14 @@ juce::String MidiPreviewerAudioProcessor::getSavedUiStateJson() const
 
 namespace
 {
+    /** Serializes all disk reads/writes to `shared_library.json` across threads and plugin instances. */
     std::mutex& getSharedLibraryFileMutex()
     {
         static std::mutex m;
         return m;
     }
 
+    /** Process-wide in-memory cache of scanned folders and MIDI file metadata shared by all plugin instances. */
     struct SharedLibraryStore
     {
         std::mutex mutex;
@@ -834,12 +641,14 @@ namespace
         std::vector<ScannedFileMetadata> files;
     };
 
+    /** Returns the singleton `SharedLibraryStore` shared across every MidiLens instance in the DAW host. */
     SharedLibraryStore& getSharedLibraryStore()
     {
         static SharedLibraryStore store;
         return store;
     }
 
+    /** Parses `shared_library.json` from disk and deduplicates folders and file paths into output vectors. */
     void readLibraryFromDisk(const juce::File& libFile,
                              std::vector<juce::String>& outFolders,
                              std::vector<ScannedFileMetadata>& outFiles)
@@ -887,6 +696,7 @@ namespace
         }
     }
 
+    /** Merges disk-loaded folders and files into `store` (caller must hold `store.mutex`). */
     void mergeIntoStoreLocked(SharedLibraryStore& store,
                               const std::vector<juce::String>& diskFolders,
                               const std::vector<ScannedFileMetadata>& diskFiles)
@@ -914,6 +724,70 @@ namespace
         store.loaded = true;
     }
 
+    /** Ensures the in-memory `SharedLibraryStore` has been hydrated from disk before mutating it. */
+    void ensureStoreHydratedFromDisk(SharedLibraryStore& store, const juce::File& libFile)
+    {
+        bool needsDiskHydration = false;
+        {
+            std::lock_guard<std::mutex> lock(store.mutex);
+            needsDiskHydration = !store.loaded;
+        }
+
+        if (!needsDiskHydration)
+            return;
+
+        std::vector<juce::String> diskFolders;
+        std::vector<ScannedFileMetadata> diskFiles;
+        readLibraryFromDisk(libFile, diskFolders, diskFiles);
+
+        std::lock_guard<std::mutex> lock(store.mutex);
+        if (!store.loaded)
+            mergeIntoStoreLocked(store, diskFolders, diskFiles);
+    }
+
+    /** Writes a UTF-8 JUCE string as a properly escaped JSON string literal directly to `out`. */
+    void writeJsonEscapedString(juce::OutputStream& out, const juce::String& str)
+    {
+        out.writeByte('"');
+        const char* utf8 = str.toRawUTF8();
+        const size_t len = str.getNumBytesAsUTF8();
+        size_t chunkStart = 0;
+
+        for (size_t i = 0; i < len; ++i)
+        {
+            const unsigned char c = static_cast<unsigned char>(utf8[i]);
+            if (c >= 0x20 && c != '"' && c != '\\')
+                continue;
+
+            if (i > chunkStart)
+                out.write(utf8 + chunkStart, i - chunkStart);
+
+            switch (c)
+            {
+                case '"':  out.write("\\\"", 2); break;
+                case '\\': out.write("\\\\", 2); break;
+                case '\b': out.write("\\b", 2);  break;
+                case '\f': out.write("\\f", 2);  break;
+                case '\n': out.write("\\n", 2);  break;
+                case '\r': out.write("\\r", 2);  break;
+                case '\t': out.write("\\t", 2);  break;
+                default:
+                {
+                    char hex[7];
+                    std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned int>(c));
+                    out.write(hex, 6);
+                    break;
+                }
+            }
+            chunkStart = i + 1;
+        }
+
+        if (len > chunkStart)
+            out.write(utf8 + chunkStart, len - chunkStart);
+        out.writeByte('"');
+    }
+
+    /** Launches a background thread to atomically stream the shared library JSON to disk via a temp file. */
     void scheduleSaveGlobalLibraryToDisk(const juce::File& libFile)
     {
         juce::Thread::launch([libFile]()
@@ -929,28 +803,44 @@ namespace
                 filesCopy = store.files;
             }
 
-            juce::DynamicObject::Ptr root = new juce::DynamicObject();
-
-            juce::Array<juce::var> foldersArr;
-            for (const auto& folder : foldersCopy)
-                foldersArr.add(folder);
-            root->setProperty("folders", foldersArr);
-
-            juce::Array<juce::var> filesArr;
-            filesArr.ensureStorageAllocated(static_cast<int>(filesCopy.size()));
-            for (const auto& item : filesCopy)
+            // Stream compact JSON directly to a temporary file without building an intermediate DynamicObject tree
+            juce::TemporaryFile tempFile(libFile);
             {
-                juce::DynamicObject::Ptr fObj = new juce::DynamicObject();
-                fObj->setProperty("name", item.name);
-                fObj->setProperty("relativePath", item.relativePath);
-                fObj->setProperty("fullPath", item.fullPath);
-                fObj->setProperty("sizeBytes", static_cast<juce::int64>(item.sizeBytes));
-                filesArr.add(juce::var(fObj.get()));
-            }
-            root->setProperty("files", filesArr);
+                juce::FileOutputStream out(tempFile.getFile());
+                if (!out.openedOk())
+                    return;
 
-            // Compact JSON (allOnOneLine = true) dramatically speeds up write & parse on large libraries
-            libFile.replaceWithText(juce::JSON::toString(juce::var(root.get()), true));
+                out.write("{\"folders\":[", 12);
+                for (size_t i = 0; i < foldersCopy.size(); ++i)
+                {
+                    if (i > 0)
+                        out.writeByte(',');
+                    writeJsonEscapedString(out, foldersCopy[i]);
+                }
+
+                out.write("],\"files\":[", 11);
+                char sizeBuf[32];
+                for (size_t i = 0; i < filesCopy.size(); ++i)
+                {
+                    if (i > 0)
+                        out.writeByte(',');
+                    const auto& item = filesCopy[i];
+                    out.write("{\"name\":", 8);
+                    writeJsonEscapedString(out, item.name);
+                    out.write(",\"relativePath\":", 16);
+                    writeJsonEscapedString(out, item.relativePath);
+                    out.write(",\"fullPath\":", 12);
+                    writeJsonEscapedString(out, item.fullPath);
+                    const int sizeLen = std::snprintf(sizeBuf, sizeof(sizeBuf), ",\"sizeBytes\":%lld}",
+                                                      static_cast<long long>(item.sizeBytes));
+                    if (sizeLen > 0)
+                        out.write(sizeBuf, static_cast<size_t>(sizeLen));
+                }
+                out.write("]}", 2);
+                out.flush();
+            }
+
+            tempFile.overwriteTargetFileWithTemporary();
         });
     }
 } // namespace
@@ -1041,22 +931,7 @@ void MidiPreviewerAudioProcessor::appendScannedFolders(const std::vector<juce::S
 {
     auto& store = getSharedLibraryStore();
     const juce::File libFile = getGlobalLibraryFile();
-
-    bool needsDiskHydration = false;
-    {
-        std::lock_guard<std::mutex> lock(store.mutex);
-        needsDiskHydration = !store.loaded;
-    }
-
-    if (needsDiskHydration)
-    {
-        std::vector<juce::String> diskFolders;
-        std::vector<ScannedFileMetadata> diskFiles;
-        readLibraryFromDisk(libFile, diskFolders, diskFiles);
-        std::lock_guard<std::mutex> lock(store.mutex);
-        if (!store.loaded)
-            mergeIntoStoreLocked(store, diskFolders, diskFiles);
-    }
+    ensureStoreHydratedFromDisk(store, libFile);
 
     bool changed = false;
     {
@@ -1091,22 +966,7 @@ void MidiPreviewerAudioProcessor::appendScannedFiles(const std::vector<ScannedFi
 {
     auto& store = getSharedLibraryStore();
     const juce::File libFile = getGlobalLibraryFile();
-
-    bool needsDiskHydration = false;
-    {
-        std::lock_guard<std::mutex> lock(store.mutex);
-        needsDiskHydration = !store.loaded;
-    }
-
-    if (needsDiskHydration)
-    {
-        std::vector<juce::String> diskFolders;
-        std::vector<ScannedFileMetadata> diskFiles;
-        readLibraryFromDisk(libFile, diskFolders, diskFiles);
-        std::lock_guard<std::mutex> lock(store.mutex);
-        if (!store.loaded)
-            mergeIntoStoreLocked(store, diskFolders, diskFiles);
-    }
+    ensureStoreHydratedFromDisk(store, libFile);
 
     bool changed = false;
     {
@@ -1128,13 +988,6 @@ void MidiPreviewerAudioProcessor::appendScannedFiles(const std::vector<ScannedFi
 
     if (changed)
         scheduleSaveGlobalLibraryToDisk(libFile);
-}
-
-std::vector<ScannedFileMetadata> MidiPreviewerAudioProcessor::getScannedFiles() const
-{
-    auto& store = getSharedLibraryStore();
-    std::lock_guard<std::mutex> lock(store.mutex);
-    return store.files;
 }
 
 std::vector<ScannedFileMetadata> MidiPreviewerAudioProcessor::getScannedFilesSlice(size_t offset, size_t count, size_t& outTotal) const
@@ -1183,19 +1036,6 @@ void MidiPreviewerAudioProcessor::retainFileChooser(std::shared_ptr<juce::FileCh
     retainedFileChoosers.push_back(std::move(chooser));
 }
 
-KeyDetectionResult MidiPreviewerAudioProcessor::getDetectedKey() const
-{
-    KeyDetectionResult res;
-    if (auto snap = getSequenceSnapshot())
-    {
-        res.keyName = snap->detectedKeyName;
-        res.rootPitch = snap->detectedRootPitch;
-        res.isMinor = snap->detectedIsMinor;
-        res.confidence = snap->keyConfidence;
-    }
-    return res;
-}
-
 juce::AudioProcessorEditor* MidiPreviewerAudioProcessor::createEditor()
 {
     return new MidiPreviewerAudioProcessorEditor(*this);
@@ -1230,6 +1070,7 @@ void MidiPreviewerAudioProcessor::setStateInformation(const void* data, int size
 
 } // namespace MidiPreviewer
 
+/** JUCE plugin entry point instantiated by the AU/VST3/Standalone wrapper. */
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new MidiPreviewer::MidiPreviewerAudioProcessor();

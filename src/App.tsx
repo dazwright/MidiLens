@@ -1,48 +1,39 @@
-import React, { useState } from 'react';
+/**
+ * @file App.tsx
+ * @description Web-browser host shell wrapping the Interactive Plugin Simulator, lazy-loaded
+ * JUCE C++ Codebase Explorer, Logic Pro AU setup guide, and one-click JUCE project ZIP exporter.
+ * (Not included in the embedded JUCE plugin bundle — see `src/pluginMain.tsx`.)
+ */
+
+import React, { useState, Suspense } from 'react';
 import { PluginSimulator } from './components/PluginSimulator';
-import { CodeExplorer } from './components/CodeExplorer';
 import { LogicProGuide } from './components/LogicProGuide';
-import { JUCE_CODE_FILES } from './codeFiles';
-import JSZip from 'jszip';
 import {
   Radio,
   Sliders,
   Code2,
   BookOpen,
   Download,
-  Sparkles,
-  Layers,
-  Music,
 } from 'lucide-react';
 
+// Lazy-load CodeExplorer so raw C++ sources & JSZip stay out of initial simulator memory
+const CodeExplorer = React.lazy(() =>
+  import('./components/CodeExplorer').then((mod) => ({ default: mod.CodeExplorer }))
+);
+
+/** Top-level web application shell providing tabbed navigation between Simulator, Codebase, and Guide. */
 export default function App() {
   const [activeTab, setActiveTab] = useState<'simulator' | 'code' | 'guide'>('simulator');
   const [isZipping, setIsZipping] = useState(false);
   const [zipError, setZipError] = useState<string | null>(null);
 
+  /** Dynamically imports `codeFiles` and downloads the ready-to-build `MidiLens_JUCE_Project.zip`. */
   const handleDownloadZip = async () => {
     setIsZipping(true);
     setZipError(null);
     try {
-      const zip = new JSZip();
-      const folder = zip.folder('MidiLens_JUCE_Project');
-
-      for (const f of JUCE_CODE_FILES) {
-        const isExec = f.path.endsWith('.sh') || f.path.endsWith('.command');
-        folder?.file(f.path, f.content, {
-          unixPermissions: isExec ? 0o755 : 0o644,
-        });
-      }
-
-      const content = await zip.generateAsync({ type: 'blob', platform: 'UNIX' });
-      const url = URL.createObjectURL(content);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'MidiLens_JUCE_Project.zip';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      const { downloadJuceProjectZip } = await import('./codeFiles');
+      await downloadJuceProjectZip();
     } catch (err) {
       setZipError('Could not package project ZIP: ' + (err as Error).message);
     } finally {
@@ -118,7 +109,7 @@ export default function App() {
             }`}
           >
             <Code2 className="w-3.5 h-3.5" />
-            <span>JUCE C++ Codebase ({JUCE_CODE_FILES.length} Files)</span>
+            <span>JUCE C++ Codebase</span>
           </button>
 
           <button
@@ -144,9 +135,15 @@ export default function App() {
         )}
 
         {activeTab === 'code' && (
-          <div>
+          <Suspense
+            fallback={
+              <div className="p-8 text-center text-xs font-mono text-slate-400">
+                Loading JUCE C++ codebase...
+              </div>
+            }
+          >
             <CodeExplorer />
-          </div>
+          </Suspense>
         )}
 
         {activeTab === 'guide' && (

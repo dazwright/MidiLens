@@ -1,13 +1,25 @@
+/**
+ * @file ArpeggiatorControls.tsx
+ * @description Hardware-styled control strip for configuring the real-time
+ * arpeggiator (bypass/engage, pattern direction, rhythmic rate, octave span,
+ * and gate length) and optionally printing the arpeggiated notes back into
+ * the active Piano Roll sequence.
+ */
 import React from 'react';
 import { PluginParameters, ArpMode, ArpRate, ArpOctaves } from '../types';
 import { Zap, Play, Layers, Gauge, Sparkles, Wand2 } from 'lucide-react';
 
+/** Props for the {@link ArpeggiatorControls} panel. */
 interface ArpeggiatorControlsProps {
+  /** Current plugin parameters containing arpeggiator state. */
   params: PluginParameters;
+  /** Functional state updater for modifying plugin parameters. */
   onParamsChange: (updater: (prev: PluginParameters) => PluginParameters) => void;
+  /** Destructively bakes the arpeggiated output into the editable sequence. */
   onApplyArpToSequence: () => void;
 }
 
+/** Available arpeggiator playback directions shown in the pattern selector. */
 const ARP_MODES: { value: ArpMode; label: string; iconSymbol: string }[] = [
   { value: 'up', label: 'Up', iconSymbol: '▲' },
   { value: 'down', label: 'Down', iconSymbol: '▼' },
@@ -17,9 +29,15 @@ const ARP_MODES: { value: ArpMode; label: string; iconSymbol: string }[] = [
   { value: 'chord', label: 'Strum', iconSymbol: '🎸' },
 ];
 
+/** Available rhythmic clock divisions for arpeggio stepping. */
 const ARP_RATES: ArpRate[] = ['1/4', '1/8', '1/16', '1/32', '1/8T', '1/16T'];
+
+/** Available octave expansion ranges (1x = original octave only, up to 4x). */
 const ARP_OCTAVES: ArpOctaves[] = [1, 2, 3, 4];
 
+/**
+ * Interactive rack panel for toggling and tuning the MidiLens arpeggiator.
+ */
 export const ArpeggiatorControls: React.FC<ArpeggiatorControlsProps> = ({
   params,
   onParamsChange,

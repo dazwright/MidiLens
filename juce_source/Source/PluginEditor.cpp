@@ -1,3 +1,10 @@
+/**
+ * @file PluginEditor.cpp
+ * @brief Implementation of `MidiPreviewerAudioProcessorEditor`: mounts the
+ * offline compiled React UI in a JUCE 8 `WebBrowserComponent`, registers all
+ * native JS<->C++ event listeners, streams large scanned libraries in chunks,
+ * handles macOS cloud hydration, and pushes diff-checked 30 Hz DAW telemetry.
+ */
 #include "PluginEditor.h"
 #include "CloudFileReader.h"
 #include <WebUIData.h>
@@ -11,6 +18,7 @@ namespace MidiPreviewer
 
 namespace
 {
+    /** Copies compiled `BinaryData` bytes into a `WebBrowserComponent::Resource` with its MIME type. */
     juce::WebBrowserComponent::Resource makeWebResource(const char* data, int size, const char* mimeType)
     {
         std::vector<std::byte> bytes(static_cast<size_t>(std::max(0, size)));
@@ -20,6 +28,7 @@ namespace
         return juce::WebBrowserComponent::Resource { std::move(bytes), juce::String(mimeType) };
     }
 
+    /** Unwraps single-element array envelopes occasionally produced by JUCE 8 WebView event dispatch. */
     juce::var unwrapPayload(const juce::var& v)
     {
         if (v.isArray() && v.size() == 1 && v[0].isObject())
@@ -27,6 +36,7 @@ namespace
         return v;
     }
 
+    /** Replaces the OS user home directory prefix with `~/` for privacy-safe UI toast display. */
     juce::String maskHomeDirectoryPath(const juce::File& file)
     {
         const juce::File homeDir = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
@@ -35,6 +45,7 @@ namespace
         return file.getFileName();
     }
 
+    /** Deletes temporary drag-export `.mid` clips older than 24 hours from `MidiLensExports`. */
     void pruneTempExportsDirectory(const juce::File& tempDir)
     {
         if (!tempDir.isDirectory())
@@ -47,6 +58,10 @@ namespace
         }
     }
 
+    /**
+     * Reads a MIDI file (enforcing a 16 MB safety ceiling and macOS cloud hydration
+     * when running on Apple platforms) and returns its Base64 representation.
+     */
     juce::String loadFileToBase64(const juce::File& file, int cloudTimeoutMs, juce::String& outError)
     {
         constexpr juce::int64 maxMidiBytes = 16 * 1024 * 1024;
@@ -78,6 +93,27 @@ namespace
         }
         return juce::Base64::toBase64(mb.getData(), mb.getSize());
        #endif
+    }
+
+    /** Recursively collects `ScannedFileMetadata` for every `.mid`/`.midi` file under `dir`. */
+    void collectDirectoryMidiMetadata(const juce::File& dir, std::vector<ScannedFileMetadata>& outList)
+    {
+        if (!dir.isDirectory())
+            return;
+
+        const juce::File scanBase = dir.getParentDirectory().exists() ? dir.getParentDirectory() : dir;
+        auto subFiles = MidiPreviewerAudioProcessor::scanFolderForMidiFiles(dir, true);
+        outList.reserve(outList.size() + static_cast<size_t>(subFiles.size()));
+
+        for (const auto& f : subFiles)
+        {
+            ScannedFileMetadata meta;
+            meta.name = f.getFileName();
+            meta.relativePath = f.getRelativePathFrom(scanBase).replaceCharacter('\\', '/');
+            meta.fullPath = f.getFullPathName();
+            meta.sizeBytes = f.getSize();
+            outList.push_back(std::move(meta));
+        }
     }
 } // namespace
 
@@ -170,9 +206,6 @@ std::optional<juce::WebBrowserComponent::Resource> MidiPreviewerAudioProcessorEd
 
     if (path.isEmpty() || path.equalsIgnoreCase("index.html"))
         return makeWebResource(WebUIData::index_html, WebUIData::index_htmlSize, "text/html; charset=utf-8");
-
-    if (path.equalsIgnoreCase("app.css") || path.endsWithIgnoreCase("/app.css"))
-        return makeWebResource(WebUIData::app_css, WebUIData::app_cssSize, "text/css; charset=utf-8");
 
     if (path.equalsIgnoreCase("app.js") || path.endsWithIgnoreCase("/app.js"))
         return makeWebResource(WebUIData::app_js, WebUIData::app_jsSize, "text/javascript; charset=utf-8");
@@ -371,11 +404,6 @@ void MidiPreviewerAudioProcessorEditor::handleAuditionNote(const juce::var& rawP
     audioProcessor.sendAudioCommand(cmd);
 }
 
-void MidiPreviewerAudioProcessorEditor::scanDirectoryAsync(const juce::File& directory)
-{
-    scanDirectoriesAsync(juce::Array<juce::File>{ directory });
-}
-
 void MidiPreviewerAudioProcessorEditor::scanDirectoriesAsync(const juce::Array<juce::File>& directories)
 {
     auto safeThis = juce::Component::SafePointer<MidiPreviewerAudioProcessorEditor>(this);
@@ -389,19 +417,7 @@ void MidiPreviewerAudioProcessorEditor::scanDirectoriesAsync(const juce::Array<j
             if (dir.isDirectory())
             {
                 scannedDirPaths.push_back(dir.getFullPathName());
-                const juce::File scanBase = dir.getParentDirectory().exists() ? dir.getParentDirectory() : dir;
-                auto subFiles = MidiPreviewerAudioProcessor::scanFolderForMidiFiles(dir, true);
-                metadataList.reserve(metadataList.size() + static_cast<size_t>(subFiles.size()));
-
-                for (const auto& f : subFiles)
-                {
-                    ScannedFileMetadata meta;
-                    meta.name = f.getFileName();
-                    meta.relativePath = f.getRelativePathFrom(scanBase).replaceCharacter('\\', '/');
-                    meta.fullPath = f.getFullPathName();
-                    meta.sizeBytes = f.getSize();
-                    metadataList.push_back(std::move(meta));
-                }
+                collectDirectoryMidiMetadata(dir, metadataList);
             }
         }
 
@@ -540,6 +556,20 @@ void MidiPreviewerAudioProcessorEditor::streamLibraryToWebView(bool fromRescan)
     (*sendNextChunk)(0);
 }
 
+void MidiPreviewerAudioProcessorEditor::emitRescanComplete(size_t totalCount)
+{
+    if (!isFrontendReady || webBrowser == nullptr)
+        return;
+
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("reset", false);
+    obj->setProperty("done", true);
+    obj->setProperty("fromRescan", true);
+    obj->setProperty("totalCount", static_cast<juce::int64>(totalCount));
+    obj->setProperty("files", juce::Array<juce::var>());
+    webBrowser->emitEventIfBrowserIsVisible("libraryChunk", juce::var(obj.get()));
+}
+
 void MidiPreviewerAudioProcessorEditor::refreshSavedFoldersAsync(const std::vector<juce::String>& folderPaths)
 {
     auto safeThis = juce::Component::SafePointer<MidiPreviewerAudioProcessorEditor>(this);
@@ -547,25 +577,7 @@ void MidiPreviewerAudioProcessorEditor::refreshSavedFoldersAsync(const std::vect
     {
         std::vector<ScannedFileMetadata> metadataList;
         for (const auto& path : folderPaths)
-        {
-            juce::File dir(path);
-            if (!dir.isDirectory())
-                continue;
-
-            const juce::File scanBase = dir.getParentDirectory().exists() ? dir.getParentDirectory() : dir;
-            auto subFiles = MidiPreviewerAudioProcessor::scanFolderForMidiFiles(dir, true);
-            metadataList.reserve(metadataList.size() + static_cast<size_t>(subFiles.size()));
-
-            for (const auto& f : subFiles)
-            {
-                ScannedFileMetadata meta;
-                meta.name = f.getFileName();
-                meta.relativePath = f.getRelativePathFrom(scanBase).replaceCharacter('\\', '/');
-                meta.fullPath = f.getFullPathName();
-                meta.sizeBytes = f.getSize();
-                metadataList.push_back(std::move(meta));
-            }
-        }
+            collectDirectoryMidiMetadata(juce::File(path), metadataList);
 
         juce::MessageManager::callAsync([safeThis, metadataList = std::move(metadataList)]()
         {
@@ -581,19 +593,9 @@ void MidiPreviewerAudioProcessorEditor::refreshSavedFoldersAsync(const std::vect
                 return;
 
             if (updatedCount != previousCount)
-            {
                 safeThis->streamLibraryToWebView(true);
-            }
             else
-            {
-                juce::DynamicObject::Ptr obj = new juce::DynamicObject();
-                obj->setProperty("reset", false);
-                obj->setProperty("done", true);
-                obj->setProperty("fromRescan", true);
-                obj->setProperty("totalCount", static_cast<juce::int64>(updatedCount));
-                obj->setProperty("files", juce::Array<juce::var>());
-                safeThis->webBrowser->emitEventIfBrowserIsVisible("libraryChunk", juce::var(obj.get()));
-            }
+                safeThis->emitRescanComplete(updatedCount);
         });
     });
 }
@@ -840,16 +842,7 @@ void MidiPreviewerAudioProcessorEditor::handleRescanSavedFolders()
         const auto folders = safeThis->audioProcessor.getScannedFolders();
         if (folders.empty())
         {
-            if (safeThis->webBrowser != nullptr && safeThis->isFrontendReady)
-            {
-                juce::DynamicObject::Ptr obj = new juce::DynamicObject();
-                obj->setProperty("reset", false);
-                obj->setProperty("done", true);
-                obj->setProperty("fromRescan", true);
-                obj->setProperty("totalCount", static_cast<juce::int64>(safeThis->audioProcessor.getScannedFilesCount()));
-                obj->setProperty("files", juce::Array<juce::var>());
-                safeThis->webBrowser->emitEventIfBrowserIsVisible("libraryChunk", juce::var(obj.get()));
-            }
+            safeThis->emitRescanComplete(safeThis->audioProcessor.getScannedFilesCount());
             return;
         }
 

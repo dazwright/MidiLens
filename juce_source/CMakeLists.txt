@@ -52,7 +52,6 @@ juce_add_binary_data(MidiLensWebUIData
     NAMESPACE   "WebUIData"
     SOURCES
         WebUI/index.html
-        WebUI/app.css
         WebUI/app.js
         WebUI/icon.svg
 )
@@ -81,15 +80,7 @@ target_sources(MidiPreviewer
         Source/PluginProcessor.cpp
         Source/PluginEditor.h
         Source/PluginEditor.cpp
-        Source/KeyDetector.h
-        Source/KeyDetector.cpp
-        Source/PianoRollComponent.h
-        Source/PianoRollComponent.cpp
         Source/LockFreeMidiFifo.h
-        Source/MidiFileExporter.h
-        Source/MidiFileExporter.cpp
-        Source/ArpEngine.h
-        Source/MidiLensLookAndFeel.h
         Source/CloudFileReader.h
 )
 

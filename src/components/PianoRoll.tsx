@@ -1,7 +1,20 @@
+/**
+ * @file PianoRoll.tsx
+ * @description Interactive hardware-CRT-styled MIDI Piano Roll editor rendered
+ * on an HTML5 `<canvas>` with a two-layer caching pipeline:
+ *  - **Static layer** (offscreen canvas): draws pitch lanes, piano keybed, bar/beat
+ *    grid, chord recognition labels, A/B loop markers, END handle, and all notes.
+ *  - **Dynamic composite pass**: blits the cached static bitmap and overlays only
+ *    the 60fps playhead and marquee selection box without re-rasterising notes.
+ *
+ * Supports left-click selection/move/resize, Alt-drag duplication, Shift-click
+ * multi-select, marquee selection, A/B loop & length handle dragging, piano key
+ * auditioning, right-click context menu editing, and keyboard shortcuts.
+ */
 import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import { MidiNote, ScaleType } from '../types';
 import { isPitchInScale, snapPitchToScale, getVelocityColor } from '../scaleUtils';
-import { getNoteName } from '../keyDetection';
+import { getNoteName, prefersFlatsForRoot } from '../keyDetection';
 import { detectChordsInSequence } from '../midiTransform';
 import {
   ZoomIn,
@@ -23,6 +36,7 @@ import {
 } from 'lucide-react';
 import { synthAudioEngine } from '../audioEngine';
 
+/** Coordinates and musical target position for the right-click context menu. */
 interface ContextMenuState {
   x: number;
   y: number;
@@ -31,27 +45,47 @@ interface ContextMenuState {
   hitNoteId?: number;
 }
 
+/** Props for the {@link PianoRoll} interactive MIDI editor component. */
 interface PianoRollProps {
+  /** Array of MIDI notes in the current sequence. */
   notes: MidiNote[];
+  /** Total loop length in quarter notes (PPQ). */
   totalLengthPpq: number;
+  /** Current playback cursor position in PPQ. */
   playheadPpq: number;
+  /** Non-destructive live preview transposition offset in semitones. */
   previewTranspose: number;
+  /** Active scale root pitch class (0 = C … 11 = B) used for lane highlighting and snapping. */
   scaleRoot: number;
+  /** Active scale type (e.g., `'major'`, `'minor'`, `'chromatic'`). */
   scaleType: ScaleType;
+  /** When true, dragged/added/pasted notes snap to pitches inside the active scale. */
   scaleLock: boolean;
+  /** Time signature numerator (default 4). */
   timeSigNumerator?: number;
+  /** Time signature denominator (default 4). */
   timeSigDenominator?: number;
+  /** Start of the optional A/B audition loop region in PPQ. */
   loopStartPpq?: number;
+  /** End of the optional A/B audition loop region in PPQ (`null` = full length). */
   loopEndPpq?: number | null;
+  /** Controlled set of selected note IDs (falls back to internal state if omitted). */
   selectedNoteIds?: Set<number>;
+  /** Invoked whenever notes are added, moved, resized, locked, or deleted. */
   onNotesChange: (notes: MidiNote[]) => void;
+  /** Invoked when the user clicks or scrubs the top timeline ruler. */
   onSeek: (ppq: number) => void;
+  /** Invoked when the sequence length is resized via the END handle or 2x/0.5x buttons. */
   onLengthChange: (newLengthPpq: number) => void;
+  /** Invoked when the user drags the A/B loop markers or resets the loop region. */
   onLoopRangeChange?: (startPpq: number, endPpq: number | null) => void;
+  /** Invoked whenever the active selection changes. */
   onSelectedNotesChange?: (selectedIds: Set<number>) => void;
+  /** Invoked immediately before destructive edits so the parent can record an Undo snapshot. */
   onSnapshotBeforeChange?: (description: string) => void;
 }
 
+/** Returns the highest numeric `id` across `notes` (0 if empty) for allocating unique new IDs. */
 function getMaxNoteId(notes: MidiNote[]): number {
   let max = 0;
   for (let i = 0; i < notes.length; i++) {
@@ -60,6 +94,7 @@ function getMaxNoteId(notes: MidiNote[]): number {
   return max;
 }
 
+/** Returns the earliest `startPpq` across `notes` (0 if empty), used to compute relative clipboard offsets. */
 function getMinStartPpq(notes: MidiNote[]): number {
   if (notes.length === 0) return 0;
   let min = notes[0].startPpq;
@@ -69,6 +104,10 @@ function getMinStartPpq(notes: MidiNote[]): number {
   return min;
 }
 
+/**
+ * High-performance canvas-based MIDI Piano Roll editor with real-time chord
+ * detection ruler, A/B loop locators, scale highlighting, and full mouse/keyboard editing.
+ */
 export const PianoRoll: React.FC<PianoRollProps> = ({
   notes,
   totalLengthPpq,
@@ -128,26 +167,41 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const [zoomX, setZoomX] = useState(1.0); // 0.5x to 4.0x
   const [zoomY, setZoomY] = useState(1.0); // 0.7x to 2.5x
 
-  // Pitch range auto-fit dynamically centered on actual notes (including transpose preview)
-  let rawMinPitch = 48;
-  let rawMaxPitch = 72;
-  if (notes.length > 0) {
-    rawMinPitch = 127;
-    rawMaxPitch = 0;
-    for (const n of notes) {
-      const eff = Math.min(127, Math.max(0, n.pitch + previewTranspose));
-      if (eff < rawMinPitch) rawMinPitch = eff;
-      if (eff > rawMaxPitch) rawMaxPitch = eff;
+  // Release offscreen backing canvas on unmount so DAW editor open/close cycles don't retain stale bitmaps
+  useEffect(() => {
+    return () => {
+      if (staticCanvasRef.current) {
+        staticCanvasRef.current.width = 0;
+        staticCanvasRef.current.height = 0;
+        staticCanvasRef.current = null;
+      }
+    };
+  }, []);
+
+  // Pitch range auto-fit dynamically centered on actual notes (memoized so 60fps playhead ticks skip scanning notes)
+  const { minPitch, maxPitch } = useMemo(() => {
+    let rawMin = 48;
+    let rawMax = 72;
+    if (notes.length > 0) {
+      rawMin = 127;
+      rawMax = 0;
+      for (let i = 0; i < notes.length; i++) {
+        const eff = Math.min(127, Math.max(0, notes[i].pitch + previewTranspose));
+        if (eff < rawMin) rawMin = eff;
+        if (eff > rawMax) rawMax = eff;
+      }
+      const span = rawMax - rawMin;
+      if (span < 16) {
+        const pad = Math.ceil((16 - span) / 2);
+        rawMin = Math.max(0, rawMin - pad);
+        rawMax = Math.min(127, rawMax + pad);
+      }
     }
-    const span = rawMaxPitch - rawMinPitch;
-    if (span < 16) {
-      const pad = Math.ceil((16 - span) / 2);
-      rawMinPitch = Math.max(0, rawMinPitch - pad);
-      rawMaxPitch = Math.min(127, rawMaxPitch + pad);
-    }
-  }
-  const minPitch = Math.max(0, rawMinPitch - 3);
-  const maxPitch = Math.min(127, rawMaxPitch + 3);
+    return {
+      minPitch: Math.max(0, rawMin - 3),
+      maxPitch: Math.min(127, rawMax + 3),
+    };
+  }, [notes, previewTranspose]);
 
   const rulerHeight = 40;
   const pianoKeysWidth = 56;
@@ -228,7 +282,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
   const baseNoteHeight = Math.max(4, (dimensions.height - rulerHeight) / pitchSpan);
   const noteHeight = baseNoteHeight * zoomY;
 
-  // Coordinate transforms
+  // Coordinate transforms mapping between musical space (PPQ / MIDI pitch) and CSS canvas pixels.
   const ppqToX = useCallback((ppq: number) => pianoKeysWidth + ppq * pixelsPerPpq, [pianoKeysWidth, pixelsPerPpq]);
   const xToPpq = useCallback((x: number) => Math.max(0, (x - pianoKeysWidth) / pixelsPerPpq), [pianoKeysWidth, pixelsPerPpq]);
   const pitchToY = useCallback((pitch: number) => rulerHeight + (maxPitch - pitch) * noteHeight, [rulerHeight, maxPitch, noteHeight]);
@@ -237,16 +291,23 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     [rulerHeight, maxPitch, minPitch, noteHeight]
   );
 
-  // Copy Callback
-  const handleCopy = useCallback(() => {
-    const targetIds =
-      contextMenu?.hitNoteId !== undefined
-        ? selectedNoteIds.has(contextMenu.hitNoteId)
-          ? selectedNoteIds
-          : new Set([contextMenu.hitNoteId])
-        : selectedNoteIds;
+  /**
+   * Resolves which note IDs an edit command should operate on: if the right-click
+   * context menu targeted a note outside the current selection, operates on that
+   * single note; otherwise operates on the full current selection.
+   */
+  const resolveTargetNoteIds = useCallback((): Set<number> => {
+    if (contextMenu?.hitNoteId !== undefined) {
+      return selectedNoteIds.has(contextMenu.hitNoteId)
+        ? selectedNoteIds
+        : new Set([contextMenu.hitNoteId]);
+    }
+    return selectedNoteIds;
+  }, [contextMenu, selectedNoteIds]);
 
-    if (targetIds.size > 0) {
+  /** Stores the specified notes in `clipboardRef` with start times normalized relative to the earliest note. */
+  const copyTargetNotesToClipboard = useCallback(
+    (targetIds: Set<number>) => {
       const selectedNotes = notes.filter((n) => targetIds.has(n.id));
       const minPpq = getMinStartPpq(selectedNotes);
       clipboardRef.current = selectedNotes.map((n) => ({
@@ -256,39 +317,36 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         velocity: n.velocity,
         channel: n.channel,
       }));
+    },
+    [notes]
+  );
+
+  /** Copies targeted notes to the internal Piano Roll clipboard. */
+  const handleCopy = useCallback(() => {
+    const targetIds = resolveTargetNoteIds();
+    if (targetIds.size > 0) {
+      copyTargetNotesToClipboard(targetIds);
     }
     setContextMenu(null);
-  }, [contextMenu, selectedNoteIds, notes]);
+  }, [resolveTargetNoteIds, copyTargetNotesToClipboard]);
 
-  // Cut Callback
+  /** Copies targeted notes to the clipboard and deletes them from the sequence. */
   const handleCut = useCallback(() => {
-    const targetIds =
-      contextMenu?.hitNoteId !== undefined
-        ? selectedNoteIds.has(contextMenu.hitNoteId)
-          ? selectedNoteIds
-          : new Set([contextMenu.hitNoteId])
-        : selectedNoteIds;
-
+    const targetIds = resolveTargetNoteIds();
     if (targetIds.size > 0) {
       if (onSnapshotBeforeChange) onSnapshotBeforeChange('Cut Notes');
-      const selectedNotes = notes.filter((n) => targetIds.has(n.id));
-      const minPpq = getMinStartPpq(selectedNotes);
-      clipboardRef.current = selectedNotes.map((n) => ({
-        pitch: n.pitch,
-        offsetPpq: n.startPpq - minPpq,
-        durationPpq: n.durationPpq,
-        velocity: n.velocity,
-        channel: n.channel,
-      }));
-
+      copyTargetNotesToClipboard(targetIds);
       const remaining = notes.filter((n) => !targetIds.has(n.id));
       onNotesChange(remaining);
       updateSelectedNoteIds(new Set());
     }
     setContextMenu(null);
-  }, [contextMenu, selectedNoteIds, notes, onNotesChange, updateSelectedNoteIds, onSnapshotBeforeChange]);
+  }, [resolveTargetNoteIds, copyTargetNotesToClipboard, notes, onNotesChange, updateSelectedNoteIds, onSnapshotBeforeChange]);
 
-  // Paste Callback
+  /**
+   * Pastes clipboard notes at `overridePpq`, the right-click location, or the
+   * current playhead position, respecting scale lock if enabled.
+   */
   const handlePaste = useCallback(
     (overridePpq?: number) => {
       if (clipboardRef.current.length > 0) {
@@ -786,7 +844,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       if (w >= 8 && noteHeight >= 4.5) {
         const pc = ((effectivePitch % 12) + 12) % 12;
         const octave = Math.floor(effectivePitch / 12) - 1;
-        const useFlats = [1, 3, 5, 8, 10].includes(scaleRoot);
+        const useFlats = prefersFlatsForRoot(scaleRoot, false);
         const noteLetter = getNoteName(pc, useFlats);
         const displayName = w >= 22 ? `${noteLetter}${octave}` : noteLetter;
         const textOffsetX = x + (showPadlock ? 12 : isSelected ? 4.5 : 3);
@@ -912,7 +970,32 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
   }, [dimensions, playheadPpq, pianoKeysWidth, rulerHeight, ppqToX, staticRenderTick, marqueeTick]);
 
-  // Mouse Handlers
+  /**
+   * Hit-tests canvas pixel coordinates against rendered note rectangles
+   * (iterating back-to-front so top-most overlapping notes win) and reports
+   * whether the pointer is inside the right-hand duration resize zone.
+   */
+  const hitTestNoteAt = (px: number, py: number, minWidth = 8): { note: MidiNote; nearEdge: boolean } | null => {
+    for (let i = notes.length - 1; i >= 0; i--) {
+      const n = notes[i];
+      const effPitch = n.pitch + previewTranspose;
+      const nx = ppqToX(n.startPpq);
+      const nw = Math.max(minWidth, n.durationPpq * pixelsPerPpq);
+      const ny = pitchToY(effPitch);
+
+      if (px >= nx && px <= nx + nw && py >= ny && py <= ny + noteHeight) {
+        const edgeZone = Math.max(8, Math.min(18, nw * 0.35));
+        return { note: n, nearEdge: px >= nx + nw - edgeZone };
+      }
+    }
+    return null;
+  };
+
+  /**
+   * Begins an interactive pointer gesture based on hit region:
+   * A/B loop markers, sequence END handle, ruler scrub, piano key audition,
+   * note move/resize (with Shift multi-select and Alt duplication), or marquee select.
+   */
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (contextMenu) {
       setContextMenu(null);
@@ -998,24 +1081,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       return;
     }
 
-    let hitNote: MidiNote | null = null;
-    let hitNearEdge = false;
-
-    for (let i = notes.length - 1; i >= 0; i--) {
-      const n = notes[i];
-      const effPitch = n.pitch + previewTranspose;
-      const nx = ppqToX(n.startPpq);
-      const nw = Math.max(8, n.durationPpq * pixelsPerPpq);
-      const ny = pitchToY(effPitch);
-
-      if (x >= nx && x <= nx + nw && y >= ny && y <= ny + noteHeight) {
-        hitNote = n;
-        // Generous right-edge resize zone (min 8px, up to 18px or 35% of note width)
-        const edgeZone = Math.max(8, Math.min(18, nw * 0.35));
-        hitNearEdge = x >= nx + nw - edgeZone;
-        break;
-      }
-    }
+    const hit = hitTestNoteAt(x, y, 8);
+    const hitNote = hit?.note ?? null;
+    const hitNearEdge = hit?.nearEdge ?? false;
 
     if (hitNote) {
       const isShift = e.shiftKey;
@@ -1106,6 +1174,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
   };
 
+  /**
+   * Updates hover cursors when idle, or applies the active drag gesture
+   * (loop marker move, length resize, timeline scrub, note move/resize, or marquee box).
+   */
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = canvasRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -1130,29 +1202,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         } else if (x <= pianoKeysWidth) {
           canvas.style.cursor = 'pointer';
         } else {
-          let isOverResizeEdge = false;
-          let isOverNote = false;
-
-          for (let i = notes.length - 1; i >= 0; i--) {
-            const n = notes[i];
-            const effPitch = n.pitch + previewTranspose;
-            const nx = ppqToX(n.startPpq);
-            const nw = Math.max(8, n.durationPpq * pixelsPerPpq);
-            const ny = pitchToY(effPitch);
-
-            if (x >= nx && x <= nx + nw && y >= ny && y <= ny + noteHeight) {
-              isOverNote = true;
-              const edgeZone = Math.max(8, Math.min(18, nw * 0.35));
-              if (x >= nx + nw - edgeZone) {
-                isOverResizeEdge = true;
-              }
-              break;
-            }
-          }
-
-          if (isOverResizeEdge) {
+          const hoverHit = hitTestNoteAt(x, y, 8);
+          if (hoverHit?.nearEdge) {
             canvas.style.cursor = 'ew-resize';
-          } else if (isOverNote) {
+          } else if (hoverHit) {
             canvas.style.cursor = 'grab';
           } else {
             canvas.style.cursor = 'crosshair';
@@ -1263,6 +1316,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
   };
 
+  /** Ends the active drag gesture and resets transient drag buffers and cursor styling. */
   const handleMouseUp = () => {
     const wasMarquee = dragRef.current.mode === 'marquee';
     dragRef.current.mode = 'none';
@@ -1276,7 +1330,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
   };
 
-  // Right-click Context Menu Handler
+  /** Opens the floating right-click context menu snapped to the nearest 1/16th grid cell and pitch lane. */
   const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -1298,19 +1352,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     targetPitch = Math.min(127, Math.max(0, targetPitch));
 
     // Check if right click hit an existing note
-    let hitNote: MidiNote | null = null;
-    for (let i = notes.length - 1; i >= 0; i--) {
-      const n = notes[i];
-      const effPitch = n.pitch + previewTranspose;
-      const nx = ppqToX(n.startPpq);
-      const nw = Math.max(6, n.durationPpq * pixelsPerPpq);
-      const ny = pitchToY(effPitch);
-
-      if (x >= nx && x <= nx + nw && y >= ny && y <= ny + noteHeight) {
-        hitNote = n;
-        break;
-      }
-    }
+    const hitNote = hitTestNoteAt(x, y, 6)?.note ?? null;
 
     if (hitNote) {
       if (!selectedNoteIds.has(hitNote.id)) {
@@ -1327,6 +1369,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     });
   };
 
+  /** Inserts a new note at the context menu's grid cell and pitch, auditioning it via WebAudio. */
   const handleAddNote = useCallback(() => {
     if (!contextMenu) return;
     if (onSnapshotBeforeChange) onSnapshotBeforeChange('Add Note');
@@ -1373,14 +1416,9 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     onSnapshotBeforeChange,
   ]);
 
+  /** Deletes all targeted/selected notes from the sequence. */
   const handleDeleteSelected = useCallback(() => {
-    const toDelete =
-      contextMenu?.hitNoteId !== undefined
-        ? selectedNoteIds.has(contextMenu.hitNoteId)
-          ? selectedNoteIds
-          : new Set([contextMenu.hitNoteId])
-        : selectedNoteIds;
-
+    const toDelete = resolveTargetNoteIds();
     if (toDelete.size > 0) {
       if (onSnapshotBeforeChange) onSnapshotBeforeChange('Delete Note(s)');
       const remaining = notes.filter((n) => !toDelete.has(n.id));
@@ -1388,16 +1426,11 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       updateSelectedNoteIds(new Set());
     }
     setContextMenu(null);
-  }, [contextMenu, selectedNoteIds, notes, onNotesChange, updateSelectedNoteIds, onSnapshotBeforeChange]);
+  }, [resolveTargetNoteIds, notes, onNotesChange, updateSelectedNoteIds, onSnapshotBeforeChange]);
 
+  /** Duplicates targeted notes immediately after their own duration end points. */
   const handleDuplicateSelected = useCallback(() => {
-    const toDup =
-      contextMenu?.hitNoteId !== undefined
-        ? selectedNoteIds.has(contextMenu.hitNoteId)
-          ? selectedNoteIds
-          : new Set([contextMenu.hitNoteId])
-        : selectedNoteIds;
-
+    const toDup = resolveTargetNoteIds();
     if (toDup.size > 0) {
       if (onSnapshotBeforeChange) onSnapshotBeforeChange('Duplicate Note(s)');
       let maxId = getMaxNoteId(notes);
@@ -1421,17 +1454,12 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       updateSelectedNoteIds(newSelected);
     }
     setContextMenu(null);
-  }, [contextMenu, selectedNoteIds, notes, onNotesChange, updateSelectedNoteIds, onSnapshotBeforeChange]);
+  }, [resolveTargetNoteIds, notes, onNotesChange, updateSelectedNoteIds, onSnapshotBeforeChange]);
 
+  /** Shifts targeted notes up or down by `semitones` (e.g., ±12 for octave jumps). */
   const handleTransposeOctave = useCallback(
     (semitones: number) => {
-      const targetIds =
-        contextMenu?.hitNoteId !== undefined
-          ? selectedNoteIds.has(contextMenu.hitNoteId)
-            ? selectedNoteIds
-            : new Set([contextMenu.hitNoteId])
-          : selectedNoteIds;
-
+      const targetIds = resolveTargetNoteIds();
       if (targetIds.size > 0) {
         if (onSnapshotBeforeChange) onSnapshotBeforeChange(`Transpose Octave (${semitones > 0 ? '+12' : '-12'})`);
         const updated = notes.map((n) => {
@@ -1445,18 +1473,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
       setContextMenu(null);
     },
-    [contextMenu, selectedNoteIds, notes, onNotesChange, onSnapshotBeforeChange]
+    [resolveTargetNoteIds, notes, onNotesChange, onSnapshotBeforeChange]
   );
 
+  /** Sets an explicit duration (in PPQ) on all targeted notes. */
   const handleSetDuration = useCallback(
     (durationPpq: number) => {
-      const targetIds =
-        contextMenu?.hitNoteId !== undefined
-          ? selectedNoteIds.has(contextMenu.hitNoteId)
-            ? selectedNoteIds
-            : new Set([contextMenu.hitNoteId])
-          : selectedNoteIds;
-
+      const targetIds = resolveTargetNoteIds();
       if (targetIds.size > 0) {
         if (onSnapshotBeforeChange) onSnapshotBeforeChange(`Set Note Duration (${durationPpq} PPQ)`);
         const updated = notes.map((n) => {
@@ -1469,18 +1492,13 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
       setContextMenu(null);
     },
-    [contextMenu, selectedNoteIds, notes, onNotesChange, onSnapshotBeforeChange]
+    [resolveTargetNoteIds, notes, onNotesChange, onSnapshotBeforeChange]
   );
 
+  /** Multiplies the duration of all targeted notes by `factor` (e.g., 2.0x or 0.5x). */
   const handleMultiplyDuration = useCallback(
     (factor: number) => {
-      const targetIds =
-        contextMenu?.hitNoteId !== undefined
-          ? selectedNoteIds.has(contextMenu.hitNoteId)
-            ? selectedNoteIds
-            : new Set([contextMenu.hitNoteId])
-          : selectedNoteIds;
-
+      const targetIds = resolveTargetNoteIds();
       if (targetIds.size > 0) {
         if (onSnapshotBeforeChange) onSnapshotBeforeChange(`Multiply Note Duration (${factor}x)`);
         const updated = notes.map((n) => {
@@ -1493,28 +1511,25 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
       setContextMenu(null);
     },
-    [contextMenu, selectedNoteIds, notes, onNotesChange, onSnapshotBeforeChange]
+    [resolveTargetNoteIds, notes, onNotesChange, onSnapshotBeforeChange]
   );
 
+  /** Selects every note in the current sequence. */
   const handleSelectAll = useCallback(() => {
     updateSelectedNoteIds(new Set(notes.map((n) => n.id)));
     setContextMenu(null);
   }, [notes, updateSelectedNoteIds]);
 
+  /** Clears the current note selection. */
   const handleDeselectAll = useCallback(() => {
     updateSelectedNoteIds(new Set());
     setContextMenu(null);
   }, [updateSelectedNoteIds]);
 
+  /** Locks or unlocks targeted notes so locked notes survive pattern re-generation. */
   const handleSetLockSelected = useCallback(
     (lockState: boolean) => {
-      const targetIds =
-        contextMenu?.hitNoteId !== undefined
-          ? selectedNoteIds.has(contextMenu.hitNoteId)
-            ? selectedNoteIds
-            : new Set([contextMenu.hitNoteId])
-          : selectedNoteIds;
-
+      const targetIds = resolveTargetNoteIds();
       if (targetIds.size > 0) {
         if (onSnapshotBeforeChange) {
           onSnapshotBeforeChange(lockState ? 'Lock Note(s)' : 'Unlock Note(s)');
@@ -1526,9 +1541,10 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
       }
       setContextMenu(null);
     },
-    [contextMenu, selectedNoteIds, notes, onNotesChange, onSnapshotBeforeChange]
+    [resolveTargetNoteIds, notes, onNotesChange, onSnapshotBeforeChange]
   );
 
+  /** Unlocks every locked note in the sequence in a single undoable operation. */
   const handleUnlockAllLocked = useCallback(() => {
     const hasAnyLocked = notes.some((n) => n.locked);
     if (hasAnyLocked) {
@@ -1595,6 +1611,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     }
   }, [contextMenu]);
 
+  /** Doubles the loop length and repeats all existing notes into the newly appended second half. */
   const handleDoubleMidi = () => {
     if (onSnapshotBeforeChange) onSnapshotBeforeChange('Double Length (2x)');
     const oldLength = totalLengthPpq;
@@ -1609,6 +1626,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
     onLengthChange(newLength);
   };
 
+  /** Halves the loop length (minimum 4 PPQ / 1 bar) and discards notes starting beyond the new boundary. */
   const handleHalveMidi = () => {
     if (onSnapshotBeforeChange) onSnapshotBeforeChange('Halve Length (0.5x)');
     const newLength = Math.max(4, totalLengthPpq / 2);

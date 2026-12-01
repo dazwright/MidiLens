@@ -1,7 +1,20 @@
+/**
+ * @file audioEngine.ts
+ * @description Built-in polyphonic WebAudio audition synthesizer and transport clock.
+ *
+ * Operating modes:
+ * - Browser simulator: drives playback timing and synthesizes dual-oscillator audio locally.
+ * - JUCE AU/VST3 plugin inside a DAW: suppresses WebAudio and forwards transport/audition
+ *   commands to the C++ `MidiLensAudioProcessor` so the DAW instrument plays the MIDI.
+ * - JUCE Standalone app: runs WebAudio for instant audible preview (toggleable via SYNTH ON/OFF)
+ *   while still forwarding MIDI commands to C++ for external MIDI output routing.
+ */
+
 import { MidiNote, PluginParameters } from './types';
 import { arpeggiateNotes } from './arpUtils';
 import { isJuceNative, emitToJuce } from './juceBridge';
 
+/** Polyphonic subtractive WebAudio synth & PPQ sequencer singleton. */
 class AudioSynthesizerEngine {
   private ctx: AudioContext | null = null;
   private isPlaying = false;
@@ -65,6 +78,10 @@ class AudioSynthesizerEngine {
   private forwardToJuce = isJuceNative();
   private standaloneMuted = false;
 
+  /**
+   * Enables or disables local WebAudio synthesis based on whether the native JUCE build is
+   * running as a Standalone app (`isStandalone = true`) vs. a DAW plugin (`false`).
+   */
   public setStandaloneMode(isStandalone: boolean) {
     if (!isJuceNative()) {
       this.suppressWebAudio = false;
@@ -83,6 +100,10 @@ class AudioSynthesizerEngine {
     }
   }
 
+  /**
+   * Mutes or unmutes the built-in standalone audition synth (used when routing MIDI exclusively
+   * to external hardware/software synths).
+   */
   public setStandaloneMuted(muted: boolean) {
     this.standaloneMuted = muted;
     if (muted) {
@@ -95,6 +116,7 @@ class AudioSynthesizerEngine {
     }
   }
 
+  /** Lazily creates and resumes the WebAudio AudioContext and master lowpass/analyser signal chain. */
   private initContext() {
     if (this.suppressWebAudio || this.standaloneMuted) return;
     if (!this.ctx) {
@@ -123,16 +145,19 @@ class AudioSynthesizerEngine {
     }
   }
 
+  /** Returns the WebAudio `AnalyserNode` for optional waveform/spectrum visualizers, or `null` when suppressed. */
   public getAnalyserNode(): AnalyserNode | null {
     if (this.suppressWebAudio) return null;
     this.initContext();
     return this.analyserNode;
   }
 
+  /** Registers a listener invoked whenever the set of currently sounding MIDI pitches changes. */
   public setOnActivePitches(cb: (pitches: number[]) => void) {
     this.onActivePitchesCallback = cb;
   }
 
+  /** Loads a new note list, sequence length (in PPQ), and base tempo into the sequencer. */
   public setSequence(notes: MidiNote[], totalPpq: number, bpm: number) {
     this.currentNotes = notes;
     this.sequenceLengthPpq = Math.max(1, totalPpq);
@@ -140,14 +165,17 @@ class AudioSynthesizerEngine {
     this.isEffectiveDirty = true;
   }
 
+  /** Updates the manual audition tempo in BPM, clamped to [20, 320]. */
   public setTempo(bpm: number) {
     this.tempoBpm = Math.min(320, Math.max(20, bpm));
   }
 
+  /** Returns the engine's current base tempo in BPM. */
   public getTempo(): number {
     return this.tempoBpm;
   }
 
+  /** Updates real-time playback parameters and invalidates the cached arpeggiated note list if arp settings changed. */
   public setParameters(params: PluginParameters) {
     const prevArp = this.params.arpEnabled;
     const prevMode = this.params.arpMode;
@@ -168,6 +196,7 @@ class AudioSynthesizerEngine {
     }
   }
 
+  /** Returns either the raw notes or the lazily recomputed arpeggiated note list. */
   private getEffectiveNotes(): MidiNote[] {
     if (!this.isEffectiveDirty) {
       return this.effectiveNotes;
@@ -187,14 +216,17 @@ class AudioSynthesizerEngine {
     return this.effectiveNotes;
   }
 
+  /** Registers the UI callback notified on each playhead PPQ advance. */
   public setOnPlayheadUpdate(cb: (ppq: number) => void) {
     this.onPlayheadCallback = cb;
   }
 
+  /** Registers the UI callback notified when play/stop state changes. */
   public setOnStateChange(cb: (playing: boolean) => void) {
     this.onStateChangeCallback = cb;
   }
 
+  /** Resolves the clamped [loopStart, loopEnd] PPQ window from the active A/B loop locators. */
   private getActiveLoopBounds(): { loopStart: number; loopEnd: number } {
     const seqLen = Math.max(0.5, this.sequenceLengthPpq);
     const loopStart = Math.max(0, Math.min(seqLen - 0.25, this.params.loopStartPpq ?? 0));
@@ -206,6 +238,7 @@ class AudioSynthesizerEngine {
     return { loopStart, loopEnd };
   }
 
+  /** Starts playback (and notifies C++ when hosted in JUCE). */
   public play() {
     if (this.forwardToJuce) {
       emitToJuce('transportCommand', { action: 'play' });
@@ -231,6 +264,7 @@ class AudioSynthesizerEngine {
     this.tickLoop();
   }
 
+  /** Internal pause routine shared by `pause()` and `stop()` so `stop()` doesn't emit a duplicate pause event to C++. */
   private pauseInternal(emitJuceEvent: boolean) {
     if (emitJuceEvent && this.forwardToJuce) {
       emitToJuce('transportCommand', { action: 'pause' });
@@ -248,10 +282,12 @@ class AudioSynthesizerEngine {
     if (this.onStateChangeCallback) this.onStateChangeCallback(false);
   }
 
+  /** Pauses playback at the current playhead position and silences sounding voices. */
   public pause() {
     this.pauseInternal(true);
   }
 
+  /** Stops playback, silences voices, and rewinds the playhead to the A loop start locator. */
   public stop() {
     const { loopStart } = this.getActiveLoopBounds();
     if (this.forwardToJuce) {
@@ -265,6 +301,7 @@ class AudioSynthesizerEngine {
     }
   }
 
+  /** Jumps the playhead to `ppq`, killing any currently ringing voices to avoid stuck notes. */
   public seek(ppq: number) {
     this.currentPpq = Math.max(0, Math.min(this.sequenceLengthPpq, ppq));
     if (this.forwardToJuce) {
@@ -276,14 +313,20 @@ class AudioSynthesizerEngine {
     if (this.onPlayheadCallback) this.onPlayheadCallback(this.currentPpq);
   }
 
+  /** Returns whether the audition transport is currently playing. */
   public getIsPlaying(): boolean {
     return this.isPlaying;
   }
 
+  /** Returns the current playhead position in quarter notes (PPQ). */
   public getCurrentPpq(): number {
     return this.currentPpq;
   }
 
+  /**
+   * Triggers a single one-shot preview note (e.g. when clicking a piano key or inserting/dragging a note).
+   * Always forwards to C++ when hosted in JUCE, and also sounds locally unless muted/suppressed.
+   */
   public auditionNote(pitch: number, velocity: number = 0.75, durationSeconds: number = 0.35) {
     if (this.forwardToJuce) {
       const transposedPitch = Math.min(127, Math.max(0, pitch + this.params.transpose));
@@ -307,6 +350,7 @@ class AudioSynthesizerEngine {
     });
   }
 
+  /** `requestAnimationFrame` transport loop that advances PPQ time and fires notes crossing the window. */
   private tickLoop = () => {
     if (!this.isPlaying) return;
 
@@ -348,6 +392,7 @@ class AudioSynthesizerEngine {
     this.animFrameId = requestAnimationFrame(this.tickLoop);
   };
 
+  /** Triggers every effective note whose `startPpq` falls inside `[startPpq, endPpq)`. */
   private triggerNotesInRange(startPpq: number, endPpq: number) {
     const notesToPlay = this.getEffectiveNotes();
     for (const note of notesToPlay) {
@@ -357,6 +402,7 @@ class AudioSynthesizerEngine {
     }
   }
 
+  /** Decrements the active-note reference count for `pitch`, removing it when no voices remain. */
   private decrementPitchCount(pitch: number) {
     const count = this.activePitchCounts.get(pitch) ?? 0;
     if (count <= 1) {
@@ -366,6 +412,11 @@ class AudioSynthesizerEngine {
     }
   }
 
+  /**
+   * Allocates a dual-oscillator (saw + slightly detuned triangle) WebAudio voice with an ADSR
+   * envelope routed through the shared lowpass filter, enforcing `MAX_POLYPHONY` voice stealing
+   * and deterministic node disconnection when the voice finishes.
+   */
   private playSynthesizerVoice(note: MidiNote) {
     if (this.suppressWebAudio || this.standaloneMuted || !this.ctx || !this.filterNode) return;
 
@@ -478,12 +529,14 @@ class AudioSynthesizerEngine {
     }, (durationSeconds + release + 0.06) * 1000);
   }
 
+  /** Emits the list of currently sounding MIDI pitches to any registered listener. */
   private notifyActivePitches() {
     if (this.onActivePitchesCallback) {
       this.onActivePitchesCallback(Array.from(this.activePitchCounts.keys()));
     }
   }
 
+  /** Immediately ramps down and disconnects every active WebAudio voice and clears pending timers. */
   private killAllVoices() {
     for (const v of this.activeVoices) {
       if (v.timerId !== null) {
@@ -498,4 +551,5 @@ class AudioSynthesizerEngine {
   }
 }
 
+/** Shared singleton instance of the audition synthesizer & sequencer. */
 export const synthAudioEngine = new AudioSynthesizerEngine();

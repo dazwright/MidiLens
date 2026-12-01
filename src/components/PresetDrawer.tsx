@@ -1,3 +1,10 @@
+/**
+ * @file PresetDrawer.tsx
+ * @description Modal preset manager for browsing factory genre packs and user
+ * presets, starring favourites, filtering by pack or search query, saving
+ * snapshots of the current plugin settings, and importing/exporting preset
+ * banks as JSON files.
+ */
 import React, { useState, useEffect, useRef } from 'react';
 import {
   MidiLensPreset,
@@ -32,15 +39,26 @@ import {
   Layers,
 } from 'lucide-react';
 
+/** Props for the {@link PresetDrawer} modal. */
 interface PresetDrawerProps {
+  /** Controls modal visibility. */
   isOpen: boolean;
+  /** Callback invoked to dismiss the drawer. */
   onClose: () => void;
+  /** ID of the currently loaded preset for active-card highlighting. */
   activePresetId: string;
+  /** Live snapshot of settings used when saving a new custom user preset. */
   currentSettings: PresetSettings;
+  /** Applies the chosen preset's settings (and optional groove sequence) to the plugin. */
   onSelectPreset: (preset: MidiLensPreset) => void;
+  /** Notifies the parent after a new custom preset is persisted. */
   onPresetSaved: (newPreset: MidiLensPreset) => void;
 }
 
+/**
+ * Full-featured preset browser and manager supporting Factory packs, User
+ * presets, Favourites, JSON import/export, and in-place two-click deletion.
+ */
 export const PresetDrawer: React.FC<PresetDrawerProps> = ({
   isOpen,
   onClose,
@@ -66,6 +84,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Hydrate persisted user presets and favourites from localStorage on mount.
   useEffect(() => {
     setUserPresets(loadUserPresets());
     setFavoriteIds(loadFavoriteIds());
@@ -78,6 +97,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({
 
   const allPresets = [...FACTORY_PRESETS, ...userPresets];
 
+  /** Toggles favourite star status for a preset ID and persists it to localStorage. */
   const toggleFavorite = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     const updated = new Set(favoriteIds);
@@ -87,6 +107,10 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({
     saveFavoriteIds(updated);
   };
 
+  /**
+   * Deletes a custom user preset using a two-step inline confirmation click
+   * (avoiding browser `window.confirm` dialogs inside DAW WebViews).
+   */
   const handleDeleteUserPreset = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (confirmDeleteId !== id) {
@@ -108,6 +132,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({
     showToast('Preset deleted.');
   };
 
+  /** Validates and saves the current plugin settings as a new user preset. */
   const handleSaveSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!saveName.trim()) return;
@@ -124,6 +149,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({
     showToast(`Preset "${newPreset.name}" saved!`);
   };
 
+  /** Exports user presets (or factory presets if none exist) as a downloadable JSON file. */
   const handleExportJson = () => {
     const jsonStr = exportPresetsToJson(userPresets.length > 0 ? userPresets : FACTORY_PRESETS);
     const blob = new Blob([jsonStr], { type: 'application/json' });
@@ -138,6 +164,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({
     showToast('Presets exported to JSON file.');
   };
 
+  /** Reads a selected JSON file, validates preset entries, and prepends them to user presets. */
   const handleImportJson = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -163,6 +190,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({
     reader.readAsText(file);
   };
 
+  /** Displays a transient notification banner in the top-right of the drawer. */
   const showToast = (msg: string) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToastMessage(msg);
@@ -172,6 +200,7 @@ export const PresetDrawer: React.FC<PresetDrawerProps> = ({
     }, 2500);
   };
 
+  // Filter combined presets by active tab, genre pack, and free-text query.
   const filteredPresets = allPresets.filter((p) => {
     if (activeTab === 'Factory' && !p.isFactory) return false;
     if (activeTab === 'User' && p.isFactory) return false;

@@ -1,3 +1,10 @@
+/**
+ * @file build-juce-webui.mjs
+ * @description Bundles the React + Tailwind v4 plugin UI (`src/pluginMain.tsx`)
+ * into a 100% offline, self-contained asset directory (`juce_source/WebUI/`)
+ * that CMake embeds directly into the AU/VST3/Standalone binary via
+ * `juce_add_binary_data` (served by `PluginEditor::getResource`).
+ */
 import { build } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -11,6 +18,11 @@ const rootDir = path.resolve(__dirname, '..');
 const outDir = path.resolve(rootDir, 'juce_source/WebUI');
 const tempOutDir = path.resolve(rootDir, 'juce_source/.webui_tmp');
 
+/**
+ * Runs a single-chunk Vite production build targeting `src/pluginMain.tsx`,
+ * inlines the compiled Tailwind CSS directly into `juce_source/WebUI/index.html`,
+ * copies `app.js` and `icon.svg`, and removes temporary build artifacts.
+ */
 async function buildJuceWebUI() {
   console.log('[MidiLens] Building self-contained JUCE 8 WebUI bundle...');
 
@@ -60,7 +72,7 @@ async function buildJuceWebUI() {
   const cssContent = cssFile ? fs.readFileSync(path.join(tempOutDir, cssFile), 'utf8') : '';
 
   fs.writeFileSync(path.join(outDir, 'app.js'), jsContent, 'utf8');
-  fs.writeFileSync(path.join(outDir, 'app.css'), cssContent, 'utf8');
+  fs.rmSync(path.join(outDir, 'app.css'), { force: true });
 
   // Copy icon.svg from public/icon.svg
   const iconSrc = path.resolve(rootDir, 'public/icon.svg');
@@ -69,7 +81,7 @@ async function buildJuceWebUI() {
   }
 
   // Generate 100% offline, sandbox-proof index.html (ZERO external CDNs or Google Fonts)
-  // Inlines compiled Tailwind v4 CSS directly in <style> AND links /app.css for complete resilience
+  // Inlines compiled Tailwind v4 CSS once directly in <style> to avoid duplicate BinaryData/WebView parsing
   const html = `<!doctype html>
 <html lang="en">
   <head>
@@ -97,7 +109,6 @@ async function buildJuceWebUI() {
     <style id="midilens-compiled-tailwind">
 ${cssContent}
     </style>
-    <link rel="stylesheet" href="/app.css" />
   </head>
   <body>
     <div id="root"></div>
@@ -110,7 +121,7 @@ ${cssContent}
   fs.rmSync(tempOutDir, { recursive: true, force: true });
 
   console.log(
-    `[MidiLens] JUCE WebUI bundle ready in juce_source/WebUI/ (app.js: ${(jsContent.length / 1024).toFixed(1)} KB, app.css: ${(cssContent.length / 1024).toFixed(1)} KB)`
+    `[MidiLens] JUCE WebUI bundle ready in juce_source/WebUI/ (app.js: ${(jsContent.length / 1024).toFixed(1)} KB, index.html incl. CSS: ${(html.length / 1024).toFixed(1)} KB)`
   );
 }
 

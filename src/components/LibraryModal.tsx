@@ -1,3 +1,11 @@
+/**
+ * @file LibraryModal.tsx
+ * @description High-performance MIDI Library Organiser modal designed to browse,
+ * filter, tag, favourite, and search large scanned MIDI collections (30,000+ files)
+ * by folder hierarchy, inferred musical category, key, BPM, and custom tags.
+ * Pre-indexes static file metadata when opened and paginates visible rows to
+ * keep UI interactions instantaneous.
+ */
 import React, { useState, useMemo } from 'react';
 import { ScannedMidiFile, LibraryFileMeta } from '../types';
 import { inferHintsFromFilename } from '../midiTransform';
@@ -27,36 +35,66 @@ import {
   Repeat,
 } from 'lucide-react';
 
+/**
+ * Returns the stable, privacy-safe lookup key used to associate favourites,
+ * tags, and detected metadata with a scanned MIDI file.
+ */
 export function getLibraryFileKey(file: ScannedMidiFile): string {
   // Never persist raw OS home/username paths into metadata keys; rely on relative pack path + filename
   return file.relativePath || file.name;
 }
 
+/** Suggested quick-pick tags shown inside the inline tag editor. */
 const PRESET_CUSTOM_TAGS = ['House', 'Trap', 'Chill', 'Melodic', 'Dark', 'Uplifting', 'Acid', 'Lo-Fi', 'Neo-Soul'];
+/** Shared empty array sentinel to avoid per-row allocations when a file has no tags. */
+const EMPTY_TAGS: string[] = [];
+/** Locale-aware natural sorter (e.g., `Loop 2` before `Loop 10`). */
+const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
+/** Props for the {@link LibraryModal} MIDI library organiser. */
 interface LibraryModalProps {
+  /** Controls modal visibility. */
   isOpen: boolean;
+  /** Callback to close the modal. */
   onClose: () => void;
+  /** Complete flat array of scanned MIDI file entries. */
   scannedFiles: ScannedMidiFile[];
+  /** Previously scanned native folder paths (JUCE mode) for display/rescanning. */
   savedFolderPaths?: string[];
+  /** Map of `fileKey -> LibraryFileMeta` (favourites, custom tags, detected key/BPM). */
   libraryMeta?: Record<string, LibraryFileMeta>;
+  /** Current plugin scale root pitch class (0–11) for "Match Current Scale" filtering. */
   projectKeyRoot?: number;
+  /** Current project tempo in BPM for "Near Project (±10)" filtering. */
   projectBpm?: number;
+  /** Toggles favourite status for a file key. */
   onToggleFavorite?: (fileKey: string) => void;
+  /** Adds a custom tag to a file key. */
   onAddTag?: (fileKey: string, tag: string) => void;
+  /** Removes a custom tag from a file key. */
   onRemoveTag?: (fileKey: string, tag: string) => void;
+  /** Loads the selected MIDI file into the active Piano Roll. */
   onSelectFile: (file: ScannedMidiFile, originalIndex: number) => void;
+  /** Index of the currently loaded file in `scannedFiles` (or `-1`). */
   activeFileIndex: number;
+  /** Opens the native/browser directory picker to add folders. */
   onScanFolderClick: () => void;
+  /** Re-scans remembered native folders for newly added MIDI files. */
   onRescanFolders?: () => void;
+  /** Clears all scanned files and remembered folder paths from the library. */
   onClearLibrary?: () => void;
+  /** True while a folder scan is currently in progress. */
   isScanning: boolean;
 }
 
+/** Top-level browsing tab in the Library Organiser. */
 type ViewMode = 'explorer' | 'categories' | 'favorites' | 'all';
+/** Sort order applied to the filtered file list. */
 type SortOption = 'name-asc' | 'name-desc' | 'folder-asc' | 'size-desc' | 'size-asc' | 'fav-first';
+/** Tempo range filter bucket. */
 type BpmRangeFilter = 'ALL' | 'LT_100' | '100_120' | '120_135' | 'GT_135' | 'MATCH_BPM';
 
+/** Tree node structure representing a directory within a scanned MIDI pack. */
 export interface FolderNode {
   path: string;
   name: string;
@@ -65,6 +103,11 @@ export interface FolderNode {
   fileIndexes: number[];
 }
 
+/**
+ * Infers a high-level musical role category (`Bass`, `Chords & Keys`,
+ * `Melody & Lead`, `Drums & Rhythm`, `Arps & Sequences`, or
+ * `General / Uncategorized`) from keywords in the file's path and filename.
+ */
 export function detectCategoryTag(relativePath: string, name: string): string {
   const full = `${relativePath} ${name}`.toLowerCase();
   if (/\b(bass|sub|808|low|bottom|root)\b/i.test(full)) return 'Bass';
@@ -75,6 +118,7 @@ export function detectCategoryTag(relativePath: string, name: string): string {
   return 'General / Uncategorized';
 }
 
+/** Maps a musical category label to its matching Lucide icon element. */
 function renderCategoryIcon(category: string, isSelected: boolean): React.ReactNode {
   const iconClass = `w-3.5 h-3.5 shrink-0 ${
     isSelected ? 'text-amber-400' : 'text-slate-400 group-hover:text-amber-300'
@@ -95,6 +139,10 @@ function renderCategoryIcon(category: string, isSelected: boolean): React.ReactN
   }
 }
 
+/**
+ * Full-screen modal organiser for exploring, searching, tagging, and loading
+ * local MIDI pack libraries.
+ */
 export const LibraryModal: React.FC<LibraryModalProps> = ({
   isOpen,
   onClose,
@@ -125,28 +173,13 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
   const [editingTagsKey, setEditingTagsKey] = useState<string | null>(null);
   const [newTagInput, setNewTagInput] = useState('');
 
-  // Collect all custom tags in library & count favorites
-  const { allCustomTags, favoritesCount } = useMemo(() => {
-    if (!isOpen) return { allCustomTags: [] as string[], favoritesCount: 0 };
-    const tagSet = new Set<string>();
-    let favs = 0;
-    for (const f of scannedFiles) {
-      const meta = libraryMeta[getLibraryFileKey(f)];
-      if (meta?.favorite) favs++;
-      meta?.tags?.forEach((t) => tagSet.add(t));
-    }
-    return {
-      allCustomTags: Array.from(tagSet).sort((a, b) => a.localeCompare(b)),
-      favoritesCount: favs,
-    };
-  }, [isOpen, scannedFiles, libraryMeta]);
-
   // Pre-index static per-file attributes (key/BPM filename hints, category, folder, lowercase search fields)
   // only when the modal opens or the scanned file list changes so typing search queries stays instant on 30k+ files
-  const { folderList, categoryMap, categoryList, indexedFiles } = useMemo(() => {
+  const { folderList, folderIndexMap, categoryMap, categoryList, indexedFiles, fileKeySet } = useMemo(() => {
     if (!isOpen) {
       return {
         folderList: [] as { folderPath: string; folderName: string; fileIndexes: number[] }[],
+        folderIndexMap: {} as Record<string, number[]>,
         categoryMap: {} as Record<string, number[]>,
         categoryList: [] as string[],
         indexedFiles: [] as {
@@ -157,15 +190,18 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
           inferredRoot?: number;
           inferredIsMinor?: boolean;
           inferredKeyLabel?: string;
+          inferredKeyLower: string;
           category: string;
           folderPath: string;
           nameLower: string;
           relPathLower: string;
         }[],
+        fileKeySet: new Set<string>(),
       };
     }
 
     const fMap: Record<string, { folderPath: string; folderName: string; fileIndexes: number[] }> = {};
+    const fIndexMap: Record<string, number[]> = {};
     const cMap: Record<string, number[]> = {
       'Bass': [],
       'Chords & Keys': [],
@@ -174,6 +210,7 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
       'Arps & Sequences': [],
       'General / Uncategorized': [],
     };
+    const keySet = new Set<string>();
 
     const indexed = scannedFiles.map((file, idx) => {
       const lastSlash = file.relativePath.lastIndexOf('/');
@@ -185,7 +222,9 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
       }
 
       if (!fMap[folderPath]) {
-        fMap[folderPath] = { folderPath, folderName, fileIndexes: [] };
+        const indexes: number[] = [];
+        fMap[folderPath] = { folderPath, folderName, fileIndexes: indexes };
+        fIndexMap[folderPath] = indexes;
       }
       fMap[folderPath].fileIndexes.push(idx);
 
@@ -194,14 +233,18 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
       cMap[category].push(idx);
 
       const inferred = inferHintsFromFilename(file.name, file.relativePath);
+      const fileKey = getLibraryFileKey(file);
+      keySet.add(fileKey);
+
       return {
         file,
-        fileKey: getLibraryFileKey(file),
+        fileKey,
         originalIndex: idx,
         inferredBpm: inferred.bpm,
         inferredRoot: inferred.rootPitch,
         inferredIsMinor: inferred.isMinor,
         inferredKeyLabel: inferred.keyLabel,
+        inferredKeyLower: inferred.keyLabel ? inferred.keyLabel.toLowerCase() : '',
         category,
         folderPath,
         nameLower: file.name.toLowerCase(),
@@ -209,114 +252,131 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
       };
     });
 
-    const fList = Object.values(fMap).sort((a, b) => a.folderPath.localeCompare(b.folderPath));
+    const fList = Object.values(fMap).sort((a, b) => NAME_COLLATOR.compare(a.folderPath, b.folderPath));
     const cList = Object.keys(cMap).filter((cat) => cMap[cat].length > 0);
 
-    return { folderList: fList, categoryMap: cMap, categoryList: cList, indexedFiles: indexed };
+    return {
+      folderList: fList,
+      folderIndexMap: fIndexMap,
+      categoryMap: cMap,
+      categoryList: cList,
+      indexedFiles: indexed,
+      fileKeySet: keySet,
+    };
   }, [isOpen, scannedFiles]);
 
-  // Filtered & Sorted File Items
-  const processedFiles = useMemo(() => {
-    if (!isOpen) return [];
-    let items = indexedFiles.map((entry) => {
-      const savedMeta = libraryMeta[entry.fileKey];
-      const bpm = savedMeta?.bpm ?? entry.file.bpm ?? entry.inferredBpm;
-      const rootPitch = savedMeta?.detectedRoot ?? entry.inferredRoot;
-      const isMinor = savedMeta?.detectedIsMinor ?? entry.inferredIsMinor;
-      const keyLabel = savedMeta?.detectedKey ?? entry.inferredKeyLabel;
-
-      return {
-        file: entry.file,
-        fileKey: entry.fileKey,
-        originalIndex: entry.originalIndex,
-        favorite: Boolean(savedMeta?.favorite),
-        tags: savedMeta?.tags || [],
-        bpm,
-        rootPitch,
-        isMinor,
-        keyLabel,
-        category: entry.category,
-        folderPath: entry.folderPath,
-        nameLower: entry.nameLower,
-        relPathLower: entry.relPathLower,
-      };
-    });
-
-    // Favourites view filter
-    if (viewMode === 'favorites') {
-      items = items.filter((item) => item.favorite);
-    }
-
-    // Search query filter (includes custom tags & detected key)
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      items = items.filter(
-        (item) =>
-          item.nameLower.includes(q) ||
-          item.relPathLower.includes(q) ||
-          item.tags.some((t) => t.toLowerCase().includes(q)) ||
-          (item.keyLabel && item.keyLabel.toLowerCase().includes(q))
-      );
-    }
-
-    // Custom Tag filter
-    if (selectedTag !== 'ALL') {
-      items = items.filter((item) => item.tags.includes(selectedTag));
-    }
-
-    // Key filter
-    if (selectedKeyFilter === 'MATCH_PROJECT') {
-      items = items.filter((item) => item.rootPitch === projectKeyRoot);
-    } else if (selectedKeyFilter !== 'ALL') {
-      const targetRoot = parseInt(selectedKeyFilter, 10);
-      if (!isNaN(targetRoot)) {
-        items = items.filter((item) => item.rootPitch === targetRoot);
+  // Collect custom tags & count favorites by scanning only libraryMeta entries present in the library
+  const { allCustomTags, favoritesCount } = useMemo(() => {
+    if (!isOpen) return { allCustomTags: EMPTY_TAGS, favoritesCount: 0 };
+    const tagSet = new Set<string>();
+    let favs = 0;
+    const metaKeys = Object.keys(libraryMeta);
+    for (let i = 0; i < metaKeys.length; i++) {
+      const k = metaKeys[i];
+      if (!fileKeySet.has(k)) continue;
+      const meta = libraryMeta[k];
+      if (meta?.favorite) favs++;
+      if (meta?.tags) {
+        for (let t = 0; t < meta.tags.length; t++) tagSet.add(meta.tags[t]);
       }
     }
+    return {
+      allCustomTags: Array.from(tagSet).sort(NAME_COLLATOR.compare),
+      favoritesCount: favs,
+    };
+  }, [isOpen, fileKeySet, libraryMeta]);
 
-    // BPM filter
-    if (bpmFilter !== 'ALL') {
-      items = items.filter((item) => {
-        if (item.bpm === undefined) return false;
-        switch (bpmFilter) {
-          case 'LT_100':
-            return item.bpm < 100;
-          case '100_120':
-            return item.bpm >= 100 && item.bpm <= 120;
-          case '120_135':
-            return item.bpm > 120 && item.bpm <= 135;
-          case 'GT_135':
-            return item.bpm > 135;
-          case 'MATCH_BPM':
-            return Math.abs(item.bpm - projectBpm) <= 10;
-          default:
-            return true;
-        }
-      });
-    }
+  // Single-pass filter over precomputed index slices with zero per-file object cloning
+  const processedFiles = useMemo(() => {
+    if (!isOpen || indexedFiles.length === 0) return [];
 
-    // Explorer Folder Filter
+    // Start from the narrowest precomputed index list when a folder or category is selected
+    let candidateIndexes: number[] | null = null;
     if (viewMode === 'explorer' && selectedFolder !== 'ALL') {
-      items = items.filter((item) => item.folderPath === selectedFolder);
+      candidateIndexes = folderIndexMap[selectedFolder] || [];
+    } else if (viewMode === 'categories' && selectedCategory !== 'ALL') {
+      candidateIndexes = categoryMap[selectedCategory] || [];
     }
 
-    // Category Filter
-    if (viewMode === 'categories' && selectedCategory !== 'ALL') {
-      items = items.filter((item) => item.category === selectedCategory);
+    const q = searchQuery.trim().toLowerCase();
+    const hasQuery = q.length > 0;
+    const filterFavOnly = viewMode === 'favorites';
+    const filterTag = selectedTag !== 'ALL';
+    const targetKeyRoot =
+      selectedKeyFilter === 'MATCH_PROJECT'
+        ? projectKeyRoot
+        : selectedKeyFilter !== 'ALL'
+        ? parseInt(selectedKeyFilter, 10)
+        : NaN;
+    const hasKeyFilter = !isNaN(targetKeyRoot);
+    const hasBpmFilter = bpmFilter !== 'ALL';
+
+    const matched: typeof indexedFiles = [];
+    const totalCandidates = candidateIndexes ? candidateIndexes.length : indexedFiles.length;
+
+    for (let i = 0; i < totalCandidates; i++) {
+      const entry = candidateIndexes ? indexedFiles[candidateIndexes[i]] : indexedFiles[i];
+      if (!entry) continue;
+
+      const savedMeta = libraryMeta[entry.fileKey];
+      const isFav = Boolean(savedMeta?.favorite);
+      if (filterFavOnly && !isFav) continue;
+
+      const tags = savedMeta?.tags || EMPTY_TAGS;
+      if (filterTag && !tags.includes(selectedTag)) continue;
+
+      if (hasKeyFilter) {
+        const rootPitch = savedMeta?.detectedRoot ?? entry.inferredRoot;
+        if (rootPitch !== targetKeyRoot) continue;
+      }
+
+      if (hasBpmFilter) {
+        const bpm = savedMeta?.bpm ?? entry.file.bpm ?? entry.inferredBpm;
+        if (bpm === undefined) continue;
+        if (bpmFilter === 'LT_100' && !(bpm < 100)) continue;
+        if (bpmFilter === '100_120' && !(bpm >= 100 && bpm <= 120)) continue;
+        if (bpmFilter === '120_135' && !(bpm > 120 && bpm <= 135)) continue;
+        if (bpmFilter === 'GT_135' && !(bpm > 135)) continue;
+        if (bpmFilter === 'MATCH_BPM' && Math.abs(bpm - projectBpm) > 10) continue;
+      }
+
+      if (hasQuery) {
+        let hit = entry.nameLower.includes(q) || entry.relPathLower.includes(q);
+        if (!hit && tags.length > 0) {
+          for (let t = 0; t < tags.length; t++) {
+            if (tags[t].toLowerCase().includes(q)) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (!hit) {
+          const keyLower = savedMeta?.detectedKey ? savedMeta.detectedKey.toLowerCase() : entry.inferredKeyLower;
+          if (keyLower && keyLower.includes(q)) hit = true;
+        }
+        if (!hit) continue;
+      }
+
+      matched.push(entry);
     }
 
-    // Sorting
-    items.sort((a, b) => {
+    matched.sort((a, b) => {
       switch (sortOption) {
-        case 'fav-first':
-          if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
-          return a.file.name.localeCompare(b.file.name);
+        case 'fav-first': {
+          const favA = Boolean(libraryMeta[a.fileKey]?.favorite);
+          const favB = Boolean(libraryMeta[b.fileKey]?.favorite);
+          if (favA !== favB) return favA ? -1 : 1;
+          return a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0;
+        }
         case 'name-asc':
-          return a.file.name.localeCompare(b.file.name);
+          return a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0;
         case 'name-desc':
-          return b.file.name.localeCompare(a.file.name);
+          return b.nameLower < a.nameLower ? -1 : b.nameLower > a.nameLower ? 1 : 0;
         case 'folder-asc':
-          return a.folderPath.localeCompare(b.folderPath) || a.file.name.localeCompare(b.file.name);
+          if (a.folderPath !== b.folderPath) {
+            return a.folderPath < b.folderPath ? -1 : 1;
+          }
+          return a.nameLower < b.nameLower ? -1 : a.nameLower > b.nameLower ? 1 : 0;
         case 'size-desc':
           return b.file.sizeBytes - a.file.sizeBytes;
         case 'size-asc':
@@ -326,10 +386,12 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
       }
     });
 
-    return items;
+    return matched;
   }, [
     isOpen,
     indexedFiles,
+    folderIndexMap,
+    categoryMap,
     libraryMeta,
     searchQuery,
     selectedFolder,
@@ -345,7 +407,7 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
 
   if (!isOpen) return null;
 
-  // Pick random file from current filtered view
+  /** Picks and loads a random MIDI file from the currently filtered result set. */
   const handleRandomFromCurrentView = () => {
     if (processedFiles.length === 0) return;
     const rand = Math.floor(Math.random() * processedFiles.length);
@@ -837,7 +899,19 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
                 </div>
               ) : (
                 <>
-                  {processedFiles.slice(0, visibleCount).map((item) => {
+                  {processedFiles.slice(0, visibleCount).map((entry) => {
+                    const savedMeta = libraryMeta[entry.fileKey];
+                    const item = {
+                      file: entry.file,
+                      fileKey: entry.fileKey,
+                      originalIndex: entry.originalIndex,
+                      favorite: Boolean(savedMeta?.favorite),
+                      tags: savedMeta?.tags || EMPTY_TAGS,
+                      bpm: savedMeta?.bpm ?? entry.file.bpm ?? entry.inferredBpm,
+                      keyLabel: savedMeta?.detectedKey ?? entry.inferredKeyLabel,
+                      category: entry.category,
+                      folderPath: entry.folderPath,
+                    };
                     const isActive = activeFileIndex === item.originalIndex;
                     const isEditingTags = editingTagsKey === item.fileKey;
                     return (

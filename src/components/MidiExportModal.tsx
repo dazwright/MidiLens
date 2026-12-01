@@ -1,17 +1,33 @@
+/**
+ * @file MidiExportModal.tsx
+ * @description Modal dialog for exporting the current Piano Roll sequence as a
+ * Standard MIDI File (`.mid`), supporting Type 0 (single-track) or Type 1
+ * (multi-track) output and optional baking of transpose, velocity scaling, and
+ * arpeggiator patterns. Bridges to native file-save dialogs when running inside
+ * the JUCE WebView host, or triggers a browser download otherwise.
+ */
 import React, { useState } from 'react';
 import { MidiSequence, PluginParameters } from '../types';
-import { serializeMidiFile } from '../midiParser';
-import { arpeggiateNotes } from '../arpUtils';
+import { buildExportMidiData } from '../midiParser';
 import { isJuceNative, emitToJuce, uint8ArrayToBase64 } from '../juceBridge';
 import { Download, FileMusic, X, Check, Layers, Disc, Settings2 } from 'lucide-react';
 
+/** Props for the {@link MidiExportModal} dialog. */
 interface MidiExportModalProps {
+  /** Controls modal visibility. */
   isOpen: boolean;
+  /** Callback invoked when the dialog is dismissed or export completes. */
   onClose: () => void;
+  /** Active MIDI sequence to serialize. */
   sequence: MidiSequence;
+  /** Active plugin parameters used when baking live transforms into the file. */
   params: PluginParameters;
 }
 
+/**
+ * Dialog allowing the user to configure MIDI format, filename, and transform
+ * baking options before saving a `.mid` file to disk.
+ */
 export const MidiExportModal: React.FC<MidiExportModalProps> = ({
   isOpen,
   onClose,
@@ -29,31 +45,17 @@ export const MidiExportModal: React.FC<MidiExportModalProps> = ({
 
   if (!isOpen) return null;
 
+  /**
+   * Serializes the sequence with the chosen export options and dispatches the
+   * binary MIDI payload either to the native JUCE save dialog or a browser download.
+   */
   const handleExport = () => {
-    let exportNotes = sequence.notes;
-
-    // Apply Arpeggiator pattern if enabled and checked
-    if (includeArp && (params.arpEnabled || includeArp)) {
-      exportNotes = arpeggiateNotes(sequence.notes, sequence.totalLengthPpq, {
-        mode: params.arpMode,
-        rate: params.arpRate,
-        octaves: params.arpOctaves,
-        gate: params.arpGate,
-      });
-    }
-
-    const exportSeq: MidiSequence = {
-      ...sequence,
-      notes: exportNotes,
-    };
-
-    const binaryData = serializeMidiFile(exportSeq, {
+    const { bytes: binaryData } = buildExportMidiData(sequence, params, {
       format,
-      transpose: includeTranspose ? params.transpose : 0,
-      velocityScale: includeVelocity ? params.velocityScale : 1.0,
-      velocityOffset: includeVelocity ? params.velocityOffset : 0,
-      bpm: sequence.bpm,
-      trackName: sequence.name,
+      includeTranspose,
+      includeVelocity,
+      includeArp,
+      includeSpeedMultiplier: false,
     });
 
     const finalFilename = filename.endsWith('.mid') ? filename : `${filename}.mid`;

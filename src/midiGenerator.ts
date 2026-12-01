@@ -1,14 +1,23 @@
+/**
+ * @file midiGenerator.ts
+ * @description Rule-based algorithmic MIDI pattern generator (zero LLM/network calls).
+ * Composes strictly in-key Melodies, Riffs, Bass Lines, and smooth voice-led Chord Progressions
+ * tailored to the active scale root, scale mode, bar length, and meter.
+ */
+
 import { MidiNote, MidiSequence, ScaleType } from './types';
 import { getNoteName } from './keyDetection';
 import { SCALE_DEFINITIONS, isPitchInScale, snapPitchToScale } from './scaleUtils';
 
+/** Supported musical part archetypes produced by the rule-based generator. */
 export type GeneratorPatternType = 'melody' | 'riff' | 'bass' | 'chords';
 
+/** Input parameters controlling key, meter, length, and archetype for `generateMusicalPattern()`. */
 export interface GeneratePatternOptions {
   type: GeneratorPatternType;
-  scaleRoot: number; // 0-11
+  scaleRoot: number; // Tonic pitch class (0 = C .. 11 = B)
   scaleType: ScaleType;
-  bars?: number; // default 4
+  bars?: number; // Number of bars to generate (default 4)
   bpm?: number;
   timeSigNumerator?: number;
   timeSigDenominator?: number;
@@ -49,10 +58,12 @@ const PENTATONIC_PROGRESSIONS_5: number[][] = [
   [0, 3, 2, 4],
 ];
 
+/** Returns a uniform random integer in the inclusive range `[min, max]`. */
 function randInt(min: number, max: number): number {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
+/** Picks a uniformly random element from a non-empty array. */
 function pickRandom<T>(arr: readonly T[]): T {
   return arr[Math.floor(Math.random() * arr.length)];
 }
@@ -90,6 +101,7 @@ function buildScalePitchLadder(
   return ladder;
 }
 
+/** Resolves the pitch class (0–11) for a 0-based scale degree, wrapping cleanly across octaves. */
 function getEffectivePitchClassForDegree(
   scaleRoot: number,
   intervals: number[],
@@ -129,6 +141,7 @@ function getDiatonicChordPitchClasses(
   return unique;
 }
 
+/** Selects a bar-by-bar chord progression (as 0-based scale degrees) suited to the scale family. */
 function selectProgressionDegrees(scaleType: ScaleType, bars: number): number[] {
   const intervals = getHarmonicScaleIntervals(scaleType);
   let baseProg: number[];
@@ -147,6 +160,7 @@ function selectProgressionDegrees(scaleType: ScaleType, bars: number): number[] 
   return out;
 }
 
+/** Finds the MIDI note in `[minMidi, maxMidi]` with the given `pitchClass` nearest to `targetCenter`. */
 function closestMidiForPitchClass(pitchClass: number, targetCenter: number, minMidi: number, maxMidi: number): number {
   let best = minMidi;
   let bestDist = 999;
@@ -235,6 +249,7 @@ function enforceKeyCompliance(
   });
 }
 
+/** Generates a voice-led diatonic chord progression with bass roots and varied rhythmic comping styles. */
 function generateChordsNotes(
   scaleRoot: number,
   scaleType: ScaleType,
@@ -329,6 +344,7 @@ function generateChordsNotes(
   return notes;
 }
 
+/** Generates a groove-based bass line anchored on chord roots/fifths with diatonic approach notes into each bar. */
 function generateBassLineNotes(
   scaleRoot: number,
   scaleType: ScaleType,
@@ -500,6 +516,7 @@ function generateBassLineNotes(
   return notes;
 }
 
+/** Generates a lyrical melody with conjunct motion, gap-fill after leaps, motif call-and-response, and cadential resolution. */
 function generateMelodyNotes(
   scaleRoot: number,
   scaleType: ScaleType,
@@ -685,6 +702,7 @@ function generateMelodyNotes(
   return notes;
 }
 
+/** Generates a syncopated ostinato riff anchored on tonic/accented intervals with phrase-end turnarounds and optional power dyads. */
 function generateRiffNotes(
   scaleRoot: number,
   scaleType: ScaleType,
@@ -814,6 +832,11 @@ function generateRiffNotes(
   return notes;
 }
 
+/**
+ * Public entry point for the rule-based MIDI generator.
+ * Dispatches to the requested archetype (`melody`, `riff`, `bass`, or `chords`), runs a strict
+ * scale-compliance pass, and returns a ready-to-load `MidiSequence`.
+ */
 export function generateMusicalPattern(options: GeneratePatternOptions): MidiSequence {
   const {
     type,

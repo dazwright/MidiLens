@@ -1,6 +1,23 @@
+/**
+ * @file PluginSimulator.tsx
+ * @description Primary MidiLens studio workstation UI component. Runs identically
+ * inside both the web browser (using the WebAudio synthesizer engine and HTML5
+ * file/folder APIs) and the native JUCE 8 AU/VST3/Standalone WebView (bridging
+ * real-time DAW telemetry, Finder folder scans, cloud-file loading, native
+ * Drag-to-DAW, and DAW project state persistence via `juceBridge.ts`).
+ *
+ * Manages:
+ *  - Active MIDI sequence, Undo/Redo history stack, and Piano Roll selection
+ *  - Real-time Krumhansl-Kessler key detection & Target Key matching
+ *  - Transport (Follow DAW vs. Free Audition), tempo scrubbing, and tap tempo
+ *  - Destructive MIDI tools (Quantise, Swing, Strum, Legato, Staccato, Harmonise,
+ *    Voicings, Reverse/Mirror/Shift, Layer Extraction, Arpeggiator, Humanise,
+ *    and Rule-Based Pattern Generation)
+ *  - Scanned MIDI library indexing, favourites, custom tags, and Drag-to-DAW export
+ */
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { MidiSequence, PluginParameters, KeyResult, ScannedMidiFile, ScaleType, QuantizeGrid, LibraryFileMeta } from '../types';
-import { PRESET_SEQUENCES, parseMidiFile, serializeMidiFile } from '../midiParser';
+import { PRESET_SEQUENCES, parseMidiFile, buildExportMidiData } from '../midiParser';
 import { analyzeKeyFromNotes, calculateSemitoneOffsetToTarget, getNoteName } from '../keyDetection';
 import {
   SCALE_DEFINITIONS,
@@ -86,22 +103,78 @@ import {
   VolumeX,
 } from 'lucide-react';
 
+/** Entry stored on the Undo/Redo stacks. Holds an immutable reference to a prior sequence state. */
 interface HistorySnapshot {
   sequence: MidiSequence;
   description: string;
 }
 
+/** Maximum number of Undo/Redo states retained in memory. */
 const MAX_HISTORY_STEPS = 50;
+/** Cap on auto-detected (non-favourited, non-tagged) metadata entries persisted to localStorage. */
 const MAX_AUTO_META_ENTRIES = 1500;
+/** Matches leading absolute OS filesystem paths so raw user paths are stripped before persisting metadata. */
 const OS_PATH_KEY_PATTERN = /^(?:\/Users\/|\/home\/|\/Volumes\/|\/|[A-Za-z]:\\|\\\\)/i;
 
-function cloneSequenceShallow(seq: MidiSequence): MidiSequence {
-  return {
-    ...seq,
-    notes: seq.notes.map((n) => ({ ...n })),
-  };
+/** Pre-grouped factory groove packs rendered inside the top sequence `<optgroup>` selector. */
+const PRESET_PACK_GROUPS = PRESET_PACKS.map((pack) => ({
+  name: pack.name,
+  items: PRESET_SEQUENCES.map((p, idx) => ({ p, idx })).filter(({ p }) => p.pack === pack.name),
+})).filter((group) => group.items.length > 0);
+
+/** Computes a deduplication key for a scanned MIDI file (native absolute path or relative path + byte size). */
+function getScannedFileDedupKey(item: ScannedMidiFile): string {
+  return item.nativePath || `${item.relativePath}::${item.sizeBytes}`;
 }
 
+/**
+ * Appends `incoming` scanned MIDI files to `prev` while skipping duplicates in O(N + M) time.
+ * Returns `prev` unchanged by reference if no new unique items were found.
+ */
+function mergeScannedFiles(prev: ScannedMidiFile[], incoming: ScannedMidiFile[]): ScannedMidiFile[] {
+  if (incoming.length === 0) return prev;
+  if (prev.length === 0) return [...incoming];
+  const existingKeys = new Set<string>();
+  for (let i = 0; i < prev.length; i++) {
+    existingKeys.add(getScannedFileDedupKey(prev[i]));
+  }
+  const deduped: ScannedMidiFile[] = [];
+  for (let i = 0; i < incoming.length; i++) {
+    const item = incoming[i];
+    const key = getScannedFileDedupKey(item);
+    if (!existingKeys.has(key)) {
+      existingKeys.add(key);
+      deduped.push(item);
+    }
+  }
+  return deduped.length > 0 ? [...prev, ...deduped] : prev;
+}
+
+/**
+ * Scales a note's normalized velocity (`0.01..1.0`) proportionally toward the
+ * endpoints when shifting a multi-note selection's average velocity from
+ * `initialAvg` to `targetAvg`, preserving relative dynamics without hard clipping.
+ */
+function scaleVelocitySample(origVel: number, initialAvg: number, targetAvg: number): number {
+  const minVel = 0.01;
+  const maxVel = 1.0;
+  const v = Math.min(maxVel, Math.max(minVel, origVel));
+  const target = Math.min(maxVel, Math.max(minVel, targetAvg));
+  if (target >= initialAvg) {
+    const denom = maxVel - initialAvg;
+    const t = denom > 0.001 ? (target - initialAvg) / denom : 1.0;
+    return Math.min(maxVel, Math.max(minVel, v + (maxVel - v) * t));
+  }
+  const denom = initialAvg - minVel;
+  const t = denom > 0.001 ? (initialAvg - target) / denom : 1.0;
+  return Math.min(maxVel, Math.max(minVel, v - (v - minVel) * t));
+}
+
+/**
+ * Keeps localStorage library metadata bounded: preserves all user-starred and
+ * custom-tagged entries unconditionally while trimming unannotated auto-detected
+ * cache entries to `MAX_AUTO_META_ENTRIES`.
+ */
 function pruneLibraryMeta(meta: Record<string, LibraryFileMeta>): Record<string, LibraryFileMeta> {
   const keys = Object.keys(meta);
   if (keys.length <= MAX_AUTO_META_ENTRIES) return meta;
@@ -128,6 +201,10 @@ function pruneLibraryMeta(meta: Record<string, LibraryFileMeta>): Record<string,
   return result;
 }
 
+/**
+ * Validates and sanitizes raw `libraryMeta` parsed from `localStorage`,
+ * stripping any legacy absolute OS path keys and clamping numeric fields.
+ */
 function sanitizeLibraryMetaRecord(rawObj: unknown): Record<string, LibraryFileMeta> {
   if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return {};
   const cleaned: Record<string, LibraryFileMeta> = {};
@@ -170,6 +247,7 @@ function sanitizeLibraryMetaRecord(rawObj: unknown): Record<string, LibraryFileM
   return pruneLibraryMeta(cleaned);
 }
 
+/** Blank 4-bar default sequence loaded before the user imports, picks, or generates MIDI. */
 const EMPTY_SEQUENCE: MidiSequence = {
   name: 'Empty',
   bpm: 120,
@@ -179,6 +257,10 @@ const EMPTY_SEQUENCE: MidiSequence = {
   notes: [],
 };
 
+/**
+ * Main MidiLens plugin interface rendered in both standalone/DAW JUCE WebViews
+ * and the web preview simulator.
+ */
 export const PluginSimulator: React.FC = () => {
   const [sequence, setSequence] = useState<MidiSequence>(EMPTY_SEQUENCE);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -269,6 +351,7 @@ export const PluginSimulator: React.FC = () => {
   const [visibleLibraryCount, setVisibleLibraryCount] = useState(50);
   const isCancelledRef = useRef(false);
   const currentDiscoveredRef = useRef<ScannedMidiFile[]>([]);
+  const libraryStreamBufferRef = useRef<ScannedMidiFile[] | null>(null);
 
   // Active Source Selection (empty on load, preset pattern, scanned folder file, or uploaded single file)
   const [activeSourceType, setActiveSourceType] = useState<'empty' | 'preset' | 'scanned' | 'custom'>('empty');
@@ -277,6 +360,10 @@ export const PluginSimulator: React.FC = () => {
   const [notificationBanner, setNotificationBanner] = useState<string | null>(null);
   const bannerTimeoutRef = useRef<number | null>(null);
 
+  /**
+   * Displays a top status banner message and optionally auto-dismisses it after
+   * `durationMs` milliseconds (cancelling any previously pending timer).
+   */
   const showNotification = useCallback((message: string | null, durationMs?: number) => {
     if (bannerTimeoutRef.current !== null) {
       window.clearTimeout(bannerTimeoutRef.current);
@@ -326,22 +413,20 @@ export const PluginSimulator: React.FC = () => {
     sequenceRef.current = sequence;
   }, [sequence]);
 
-  // Push snapshot before performing destructive sequence changes (maintains up to 50 historical steps)
-  const pushHistorySnapshot = useCallback(
-    (description: string) => {
-      const snap = cloneSequenceShallow(sequenceRef.current);
-      setPastHistory((prev) => [
-        ...prev.slice(-(MAX_HISTORY_STEPS - 1)),
-        {
-          sequence: snap,
-          description,
-        },
-      ]);
-      setFutureHistory([]); // Clear redo
-    },
-    []
-  );
+  /** Saves the current sequence onto the Undo stack and clears the Redo stack before a destructive edit. */
+  const pushHistorySnapshot = useCallback((description: string) => {
+    const snap = sequenceRef.current;
+    setPastHistory((prev) => [
+      ...prev.slice(-(MAX_HISTORY_STEPS - 1)),
+      {
+        sequence: snap,
+        description,
+      },
+    ]);
+    setFutureHistory([]);
+  }, []);
 
+  /** Restores the most recent Undo snapshot and pushes the current sequence onto the Redo stack. */
   const handleUndo = useCallback(() => {
     setPastHistory((prevPast) => {
       if (prevPast.length === 0) return prevPast;
@@ -350,7 +435,7 @@ export const PluginSimulator: React.FC = () => {
 
       setFutureHistory((prevFuture) => [
         {
-          sequence: cloneSequenceShallow(sequenceRef.current),
+          sequence: sequenceRef.current,
           description: 'Undo',
         },
         ...prevFuture.slice(0, MAX_HISTORY_STEPS - 1),
@@ -361,6 +446,7 @@ export const PluginSimulator: React.FC = () => {
     });
   }, []);
 
+  /** Re-applies the next snapshot from the Redo stack and saves the current sequence onto the Undo stack. */
   const handleRedo = useCallback(() => {
     setFutureHistory((prevFuture) => {
       if (prevFuture.length === 0) return prevFuture;
@@ -370,7 +456,7 @@ export const PluginSimulator: React.FC = () => {
       setPastHistory((prevPast) => [
         ...prevPast.slice(-(MAX_HISTORY_STEPS - 1)),
         {
-          sequence: cloneSequenceShallow(sequenceRef.current),
+          sequence: sequenceRef.current,
           description: 'Redo',
         },
       ]);
@@ -379,6 +465,61 @@ export const PluginSimulator: React.FC = () => {
       return newFuture;
     });
   }, []);
+
+  /**
+   * Commits a freshly parsed MIDI sequence into editor state, resets transport
+   * and loop bounds, updates library metadata (detected key & BPM), and posts a
+   * confirmation banner. Shared by both browser `FileReader` and native JUCE loads.
+   */
+  const commitLoadedSequence = useCallback(
+    (
+      parsed: MidiSequence,
+      fileName: string,
+      options?: {
+        sourceType?: 'scanned' | 'custom';
+        scannedIndex?: number;
+        libraryMetaKey?: string;
+      }
+    ) => {
+      synthAudioEngine.stop();
+      setPlayheadPpq(0);
+      setSelectedNoteIds(new Set());
+      setParams((prev) => ({ ...prev, loopStartPpq: 0, loopEndPpq: null }));
+
+      if (options?.sourceType === 'custom') {
+        setActiveSourceType('custom');
+        setCurrentScannedFileIdx(-1);
+      } else if (options?.sourceType === 'scanned') {
+        setActiveSourceType('scanned');
+        if (typeof options.scannedIndex === 'number' && options.scannedIndex >= 0) {
+          setCurrentScannedFileIdx(options.scannedIndex);
+        }
+      }
+
+      if (options?.libraryMetaKey) {
+        const fileKey = options.libraryMetaKey;
+        const detected = analyzeKeyFromNotes(parsed.notes);
+        setLibraryMeta((prev) => ({
+          ...prev,
+          [fileKey]: {
+            ...prev[fileKey],
+            detectedKey: detected.keyName,
+            detectedRoot: detected.rootPitch,
+            detectedIsMinor: detected.isMinor,
+            bpm: parsed.bpm,
+          },
+        }));
+      }
+
+      setSequence(parsed);
+      if (parsed.notes.length === 0) {
+        showNotification(`Warning: "${fileName}" was loaded but contains no MIDI note events.`, 5000);
+      } else {
+        showNotification(`✓ Loaded "${fileName}" (${parsed.notes.length} notes) into piano roll.`, 3500);
+      }
+    },
+    [showNotification]
+  );
 
   // Global Keyboard Shortcuts (Cmd+Z / Ctrl+Z for Undo, Cmd+Shift+Z / Ctrl+Y for Redo)
   useEffect(() => {
@@ -642,18 +783,7 @@ export const PluginSimulator: React.FC = () => {
         return;
       }
 
-      setScannedFiles((prev) => {
-        if (prev.length === 0) {
-          return incoming;
-        }
-        const existingKeys = new Set(
-          prev.map((p) => p.nativePath || `${p.relativePath}::${p.sizeBytes}`)
-        );
-        const deduped = incoming.filter(
-          (d) => !existingKeys.has(d.nativePath || `${d.relativePath}::${d.sizeBytes}`)
-        );
-        return [...prev, ...deduped];
-      });
+      setScannedFiles((prev) => mergeScannedFiles(prev, incoming));
       setVisibleLibraryCount(50);
 
       showNotification(
@@ -680,14 +810,29 @@ export const PluginSimulator: React.FC = () => {
         : [];
 
       if (payload.reset) {
-        setScannedFiles(chunk);
-      } else if (chunk.length > 0) {
-        setScannedFiles((prev) => [...prev, ...chunk]);
+        libraryStreamBufferRef.current = chunk;
+      } else {
+        if (!libraryStreamBufferRef.current) {
+          libraryStreamBufferRef.current = [...scannedFilesRef.current];
+        }
+        if (chunk.length > 0) {
+          libraryStreamBufferRef.current.push(...chunk);
+        }
+      }
+
+      const buffered = libraryStreamBufferRef.current;
+      // Commit on completion or periodically every ~4,000 items to avoid O(N^2) array copies during 30k+ chunk streams
+      if (payload.done || buffered.length % 4000 < chunk.length) {
+        const snapshot = payload.done ? buffered : buffered.slice();
+        if (payload.done) {
+          libraryStreamBufferRef.current = null;
+        }
+        setScannedFiles(snapshot);
       }
 
       if (payload.done && payload.fromRescan) {
         setIsRescanning(false);
-        const total = Number(payload.totalCount ?? chunk.length);
+        const total = Number(payload.totalCount ?? buffered.length);
         showNotification(`✓ Library rescanned (${total.toLocaleString()} MIDI files indexed).`, 3500);
       }
     });
@@ -702,18 +847,10 @@ export const PluginSimulator: React.FC = () => {
         const fileName = String(payload.name || 'Loaded.mid');
         const buf = base64ToArrayBuffer(String(payload.base64));
         const parsed = parseMidiFile(buf, fileName);
-        synthAudioEngine.stop();
-        setPlayheadPpq(0);
-        setSelectedNoteIds(new Set());
-        setParams((prev) => ({ ...prev, loopStartPpq: 0, loopEndPpq: null }));
+
         if (payload.sourceType === 'custom') {
-          setActiveSourceType('custom');
-          setCurrentScannedFileIdx(-1);
+          commitLoadedSequence(parsed, fileName, { sourceType: 'custom' });
         } else {
-          setActiveSourceType('scanned');
-          if (typeof payload.index === 'number' && payload.index >= 0) {
-            setCurrentScannedFileIdx(payload.index);
-          }
           const matchedFile =
             (typeof payload.index === 'number' && scannedFilesRef.current[payload.index]) ||
             (payload.fullPath
@@ -721,23 +858,11 @@ export const PluginSimulator: React.FC = () => {
               : undefined);
           // Never embed raw OS nativePath in persisted libraryMeta keys
           const fileKey = matchedFile ? getLibraryFileKey(matchedFile) : fileName;
-          const detected = analyzeKeyFromNotes(parsed.notes);
-          setLibraryMeta((prev) => ({
-            ...prev,
-            [fileKey]: {
-              ...prev[fileKey],
-              detectedKey: detected.keyName,
-              detectedRoot: detected.rootPitch,
-              detectedIsMinor: detected.isMinor,
-              bpm: parsed.bpm,
-            },
-          }));
-        }
-        setSequence(parsed);
-        if (parsed.notes.length === 0) {
-          showNotification(`Warning: "${fileName}" was loaded but contains no MIDI note events.`, 5000);
-        } else {
-          showNotification(`✓ Loaded "${fileName}" (${parsed.notes.length} notes) into piano roll.`, 3500);
+          commitLoadedSequence(parsed, fileName, {
+            sourceType: 'scanned',
+            scannedIndex: typeof payload.index === 'number' ? payload.index : undefined,
+            libraryMetaKey: fileKey,
+          });
         }
       } catch (err) {
         showNotification(`Could not parse MIDI file: ${(err as Error).message}`, 5000);
@@ -806,6 +931,7 @@ export const PluginSimulator: React.FC = () => {
     emitToJuce('frontendReady', {});
 
     return () => {
+      libraryStreamBufferRef.current = null;
       unsubHostEnv();
       unsubTelemetry();
       unsubLibrary();
@@ -815,7 +941,7 @@ export const PluginSimulator: React.FC = () => {
       unsubExportSaved();
       unsubRestore();
     };
-  }, [showNotification]);
+  }, [showNotification, commitLoadedSequence]);
 
   // Persist instance UI state to C++ processor for DAW project / window reload recall
   // Deliberately excludes local user sample library metadata so DAW projects stay portable and private
@@ -835,6 +961,7 @@ export const PluginSimulator: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [sequence, params, activeLensPreset?.id, activeSourceType, currentScannedFileIdx]);
 
+  /** Toggles favourite star status for a scanned MIDI file in `libraryMeta`. */
   const handleToggleFavorite = useCallback((fileKey: string) => {
     setLibraryMeta((prev) => {
       const existing = prev[fileKey] || {};
@@ -848,6 +975,7 @@ export const PluginSimulator: React.FC = () => {
     });
   }, []);
 
+  /** Appends a case-insensitive unique custom tag to a scanned MIDI file in `libraryMeta`. */
   const handleAddTag = useCallback((fileKey: string, rawTag: string) => {
     const clean = rawTag.trim();
     if (!clean) return;
@@ -865,6 +993,7 @@ export const PluginSimulator: React.FC = () => {
     });
   }, []);
 
+  /** Removes a custom tag from a scanned MIDI file in `libraryMeta`. */
   const handleRemoveTag = useCallback((fileKey: string, tagToRemove: string) => {
     setLibraryMeta((prev) => {
       const existing = prev[fileKey];
@@ -879,7 +1008,7 @@ export const PluginSimulator: React.FC = () => {
     });
   }, []);
 
-  // Apply current arpeggiator settings directly to sequence notes
+  /** Destructively bakes the active arpeggiator pattern directly into the Piano Roll notes. */
   const handleApplyArpToSequence = useCallback(() => {
     pushHistorySnapshot(`Apply Arp (${params.arpMode.toUpperCase()} ${params.arpRate})`);
     const arped = arpeggiateNotes(sequence.notes, sequence.totalLengthPpq, {
@@ -949,6 +1078,7 @@ export const PluginSimulator: React.FC = () => {
     setTempoInputValue(String(sequence.bpm));
   }, [sequence.bpm]);
 
+  /** Clamps and commits a new sequence tempo (20–320 BPM) to state and the audio engine. */
   const handleTempoChange = useCallback((newBpm: number) => {
     const clamped = Math.round(Math.min(320, Math.max(20, newBpm)));
     if (!isNaN(clamped)) {
@@ -961,6 +1091,7 @@ export const PluginSimulator: React.FC = () => {
     }
   }, []);
 
+  /** Nudges the sequence tempo up or down by `delta` BPM (clamped to 20–320). */
   const stepTempo = useCallback((delta: number) => {
     setSequence((prev) => {
       const nextBpm = Math.round(Math.min(320, Math.max(20, prev.bpm + delta)));
@@ -973,6 +1104,10 @@ export const PluginSimulator: React.FC = () => {
   const [isTempoDragging, setIsTempoDragging] = useState(false);
   const tempoInputRef = useRef<HTMLInputElement>(null);
 
+  /**
+   * Handles DAW-style vertical mouse scrubbing on the BPM readout (hold Shift
+   * for fine precision); falls back to focusing the text input on a simple click.
+   */
   const handleTempoMouseDown = (e: React.MouseEvent<HTMLInputElement>) => {
     // Only drag on primary left click
     if (e.button !== 0) return;
@@ -1014,6 +1149,7 @@ export const PluginSimulator: React.FC = () => {
     window.addEventListener('mouseup', handleMouseUp);
   };
 
+  /** Computes average BPM from recent tap intervals within a 3-second rolling window. */
   const handleTapTempo = useCallback(() => {
     setIsTapActive(true);
     if (tapTimeoutRef.current) {
@@ -1070,6 +1206,10 @@ export const PluginSimulator: React.FC = () => {
   const effectiveGenRoot = params.scaleRoot;
   const effectiveGenScale = params.scaleType;
 
+  /**
+   * Generates a new rule-based musical pattern (chords, bass, melody, or riff)
+   * in the current scale while preserving any notes the user has locked on the Piano Roll.
+   */
   const handleGeneratePattern = useCallback(
     (overrideType?: GeneratorPatternType) => {
       const patternType = overrideType ?? generatorType;
@@ -1186,12 +1326,6 @@ export const PluginSimulator: React.FC = () => {
       params.scaleType
     );
     setSequence((s) => ({ ...s, notes: harmonized }));
-  };
-
-  // Legacy DAW Match
-  const applyDawKeyMatch = () => {
-    const semitones = calculateSemitoneOffsetToTarget(keyResult.rootPitch, params.targetKeyRoot);
-    setParams((prev) => ({ ...prev, transpose: semitones }));
   };
 
   // Quantize Timing to Grid (with Strength %)
@@ -1354,31 +1488,63 @@ export const PluginSimulator: React.FC = () => {
     }
   }, [selectedNoteIds, sequence.notes]);
 
-  // Selected notes velocity calculations
-  const selectedNotes = sequence.notes.filter((n) => selectedNoteIds.has(n.id));
+  // Selected notes velocity calculations (memoized so 60fps playhead ticks skip O(N) scans)
+  const { selectedNotes, avgVelocity } = useMemo(() => {
+    if (selectedNoteIds.size === 0) {
+      return { selectedNotes: [] as typeof sequence.notes, avgVelocity: 0.75 };
+    }
+    const sel: typeof sequence.notes = [];
+    let velSum = 0;
+    for (let i = 0; i < sequence.notes.length; i++) {
+      const n = sequence.notes[i];
+      if (selectedNoteIds.has(n.id)) {
+        sel.push(n);
+        velSum += n.velocity;
+      }
+    }
+    return {
+      selectedNotes: sel,
+      avgVelocity: sel.length > 0 ? velSum / sel.length : 0.75,
+    };
+  }, [sequence.notes, selectedNoteIds]);
+
   const hasSelectedNotes = selectedNotes.length > 0;
-  const avgVelocity = hasSelectedNotes
-    ? selectedNotes.reduce((acc, n) => acc + n.velocity, 0) / selectedNotes.length
-    : 0.75;
   const avgMidiVelocity = Math.round(avgVelocity * 127);
   const linePercent = Math.min(100, Math.max(0, avgVelocity * 100));
 
-  const scaleVelocitySample = (origVel: number, initialAvg: number, targetAvg: number): number => {
-    const minVel = 0.01;
-    const maxVel = 1.0;
-    const v = Math.min(maxVel, Math.max(minVel, origVel));
-    const target = Math.min(maxVel, Math.max(minVel, targetAvg));
-    if (target >= initialAvg) {
-      const denom = maxVel - initialAvg;
-      const t = denom > 0.001 ? (target - initialAvg) / denom : 1.0;
-      return Math.min(maxVel, Math.max(minVel, v + (maxVel - v) * t));
-    }
-    const denom = initialAvg - minVel;
-    const t = denom > 0.001 ? (initialAvg - target) / denom : 1.0;
-    return Math.min(maxVel, Math.max(minVel, v - (v - minVel) * t));
-  };
+  /** Updates velocities of selected notes using `scaleVelocitySample` (single-note direct or multi-note relative). */
+  const applyScaledVelocity = useCallback(
+    (
+      targetAvg: number,
+      singleTargetId: number | null,
+      initialAvg: number,
+      initialVelMap: Map<number, number> | null,
+      activeIds?: Set<number>
+    ) => {
+      setSequence((s) => ({
+        ...s,
+        notes: s.notes.map((n) => {
+          if (singleTargetId !== null) {
+            return n.id === singleTargetId ? { ...n, velocity: targetAvg } : n;
+          }
+          if (initialVelMap) {
+            const initV = initialVelMap.get(n.id);
+            if (initV !== undefined) {
+              return { ...n, velocity: scaleVelocitySample(initV, initialAvg, targetAvg) };
+            }
+            return n;
+          }
+          if (activeIds && activeIds.has(n.id)) {
+            return { ...n, velocity: scaleVelocitySample(n.velocity, initialAvg, targetAvg) };
+          }
+          return n;
+        }),
+      }));
+    },
+    []
+  );
 
-  // Apply new average velocity with endpoint-preserving scaling to all selected notes
+  /** Applies a target average velocity (`0.01..1.0`) to the selected notes, optionally pushing an Undo snapshot. */
   const applyVelocityToSelectedNotes = useCallback(
     (targetAvgVel: number, recordHistory = false) => {
       if (selectedNotes.length === 0) return;
@@ -1389,42 +1555,32 @@ export const PluginSimulator: React.FC = () => {
       }
 
       if (selectedNotes.length === 1) {
-        const targetId = selectedNotes[0].id;
-        setSequence((s) => ({
-          ...s,
-          notes: s.notes.map((n) => (n.id === targetId ? { ...n, velocity: clampedAvg } : n)),
-        }));
+        applyScaledVelocity(clampedAvg, selectedNotes[0].id, avgVelocity, null);
       } else {
-        const currentAvg =
-          selectedNotes.reduce((acc, n) => acc + n.velocity, 0) / selectedNotes.length;
-
-        setSequence((s) => ({
-          ...s,
-          notes: s.notes.map((n) => {
-            if (selectedNoteIds.has(n.id)) {
-              return { ...n, velocity: scaleVelocitySample(n.velocity, currentAvg, clampedAvg) };
-            }
-            return n;
-          }),
-        }));
+        applyScaledVelocity(clampedAvg, null, avgVelocity, null, selectedNoteIds);
       }
     },
-    [selectedNotes, selectedNoteIds]
+    [selectedNotes, selectedNoteIds, avgVelocity, pushHistorySnapshot, applyScaledVelocity]
   );
 
   const heatmapBarRef = useRef<HTMLDivElement>(null);
 
+  /**
+   * Starts interactive horizontal or vertical scrubbing on the velocity heatmap
+   * slider bar. Automatically selects all notes if none are currently selected,
+   * and auditions the updated velocity on release.
+   */
   const handleVelocityMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     const barEl = heatmapBarRef.current;
     if (!barEl) return;
 
-    let currentSelectedNotes = sequence.notes.filter((n) => selectedNoteIds.has(n.id));
+    let currentSelectedNotes = selectedNotes;
     if (currentSelectedNotes.length === 0) {
       // Auto-select all notes if none selected so drag immediately works
       const allIds = new Set(sequence.notes.map((n) => n.id));
       setSelectedNoteIds(allIds);
-      currentSelectedNotes = [...sequence.notes];
+      currentSelectedNotes = sequence.notes;
     }
     if (currentSelectedNotes.length === 0) return;
 
@@ -1434,30 +1590,16 @@ export const PluginSimulator: React.FC = () => {
 
     const initialAvg =
       currentSelectedNotes.reduce((acc, n) => acc + n.velocity, 0) / currentSelectedNotes.length;
-    const initialVelMap = new Map<number, number>();
-    currentSelectedNotes.forEach((n) => initialVelMap.set(n.id, n.velocity));
+    const singleId = currentSelectedNotes.length === 1 ? currentSelectedNotes[0].id : null;
+    const initialVelMap =
+      singleId === null
+        ? new Map<number, number>(currentSelectedNotes.map((n) => [n.id, n.velocity]))
+        : null;
 
     const clickRatio = Math.min(1.0, Math.max(0.01, (startX - rect.left) / rect.width));
     let lastAvg = clickRatio;
 
-    if (currentSelectedNotes.length === 1) {
-      const targetId = currentSelectedNotes[0].id;
-      setSequence((s) => ({
-        ...s,
-        notes: s.notes.map((n) => (n.id === targetId ? { ...n, velocity: clickRatio } : n)),
-      }));
-    } else {
-      setSequence((s) => ({
-        ...s,
-        notes: s.notes.map((n) => {
-          if (initialVelMap.has(n.id)) {
-            const initV = initialVelMap.get(n.id)!;
-            return { ...n, velocity: scaleVelocitySample(initV, initialAvg, clickRatio) };
-          }
-          return n;
-        }),
-      }));
-    }
+    applyScaledVelocity(clickRatio, singleId, initialAvg, initialVelMap);
 
     const handleMouseMove = (moveEvent: MouseEvent) => {
       const deltaX = moveEvent.clientX - startX;
@@ -1471,24 +1613,7 @@ export const PluginSimulator: React.FC = () => {
       }
       lastAvg = targetAvg;
 
-      if (currentSelectedNotes.length === 1) {
-        const targetId = currentSelectedNotes[0].id;
-        setSequence((s) => ({
-          ...s,
-          notes: s.notes.map((n) => (n.id === targetId ? { ...n, velocity: targetAvg } : n)),
-        }));
-      } else {
-        setSequence((s) => ({
-          ...s,
-          notes: s.notes.map((n) => {
-            if (initialVelMap.has(n.id)) {
-              const initV = initialVelMap.get(n.id)!;
-              return { ...n, velocity: scaleVelocitySample(initV, initialAvg, targetAvg) };
-            }
-            return n;
-          }),
-        }));
-      }
+      applyScaledVelocity(targetAvg, singleId, initialAvg, initialVelMap);
     };
 
     const handleMouseUp = () => {
@@ -1505,8 +1630,12 @@ export const PluginSimulator: React.FC = () => {
   };
 
   // MIDI Pattern Selection Navigation
-  const currentSequenceIdx = PRESET_SEQUENCES.findIndex((s) => s.name === sequence.name);
+  const currentSequenceIdx = useMemo(
+    () => PRESET_SEQUENCES.findIndex((s) => s.name === sequence.name),
+    [sequence.name]
+  );
 
+  /** Loads a built-in factory groove by index and syncs matching scale/grid preset settings. */
   const handleSelectSequence = (idx: number) => {
     const safeIdx = (idx + PRESET_SEQUENCES.length) % PRESET_SEQUENCES.length;
     const newSeq = PRESET_SEQUENCES[safeIdx];
@@ -1532,6 +1661,10 @@ export const PluginSimulator: React.FC = () => {
     }
   };
 
+  /**
+   * Loads a scanned library MIDI entry either from its in-memory browser `File`
+   * handle or by asking the native JUCE host to read it (including cloud hydration).
+   */
   const loadScannedItem = (item: ScannedMidiFile, idx?: number) => {
     if (item.file) {
       loadMidiFromFile(item.file, item);
@@ -1551,7 +1684,7 @@ export const PluginSimulator: React.FC = () => {
     }
   };
 
-  // Handle file or preset selection from the top dropdown
+  /** Routes selections from the top source dropdown (open library modal, scanned file, or factory preset). */
   const handleItemSelect = (val: string) => {
     if (val === 'open_library') {
       setShowFolderModal(true);
@@ -1572,6 +1705,7 @@ export const PluginSimulator: React.FC = () => {
     }
   };
 
+  /** Triggers a background re-index of all remembered native MIDI library folders in JUCE. */
   const handleRescanSavedFolders = useCallback(() => {
     if (!isJuceNative() || isRescanning) return;
     setIsRescanning(true);
@@ -1673,12 +1807,7 @@ export const PluginSimulator: React.FC = () => {
     setIsWaitingFolderAuth(false);
     const discovered = [...currentDiscoveredRef.current];
     currentDiscoveredRef.current = [];
-    setScannedFiles((prev) => {
-      if (prev.length === 0) return discovered;
-      const existingKeys = new Set(prev.map((p) => `${p.relativePath}::${p.sizeBytes}`));
-      const deduped = discovered.filter((d) => !existingKeys.has(`${d.relativePath}::${d.sizeBytes}`));
-      return [...prev, ...deduped];
-    });
+    setScannedFiles((prev) => mergeScannedFiles(prev, discovered));
     setVisibleLibraryCount(50);
     if (discovered.length > 0) {
       showNotification(`✓ Added ${discovered.length.toLocaleString()} MIDI files to library.`, 4000);
@@ -1776,12 +1905,7 @@ export const PluginSimulator: React.FC = () => {
         setTimeout(processNextChunk, 0);
       } else {
         currentDiscoveredRef.current = [];
-        setScannedFiles((prev) => {
-          if (prev.length === 0) return [...discovered];
-          const existingKeys = new Set(prev.map((p) => `${p.relativePath}::${p.sizeBytes}`));
-          const newItems = discovered.filter((d) => !existingKeys.has(`${d.relativePath}::${d.sizeBytes}`));
-          return [...prev, ...newItems];
-        });
+        setScannedFiles((prev) => mergeScannedFiles(prev, discovered));
         setIsScanning(false);
         setVisibleLibraryCount(50);
 
@@ -1800,6 +1924,7 @@ export const PluginSimulator: React.FC = () => {
     setTimeout(processNextChunk, 10);
   };
 
+  /** Reads a browser `File` as an `ArrayBuffer`, parses it into a `MidiSequence`, and commits it to the Piano Roll. */
   const loadMidiFromFile = (file?: File, scannedItem?: ScannedMidiFile) => {
     if (!file) return;
     showNotification(`⏳ Loading "${file.name}"...`);
@@ -1815,30 +1940,9 @@ export const PluginSimulator: React.FC = () => {
           return;
         }
         const parsed = parseMidiFile(buffer, file.name);
-        synthAudioEngine.stop();
-        setPlayheadPpq(0);
-        setSelectedNoteIds(new Set());
-        setParams((prev) => ({ ...prev, loopStartPpq: 0, loopEndPpq: null }));
-        if (scannedItem) {
-          const fileKey = getLibraryFileKey(scannedItem);
-          const detected = analyzeKeyFromNotes(parsed.notes);
-          setLibraryMeta((prev) => ({
-            ...prev,
-            [fileKey]: {
-              ...prev[fileKey],
-              detectedKey: detected.keyName,
-              detectedRoot: detected.rootPitch,
-              detectedIsMinor: detected.isMinor,
-              bpm: parsed.bpm,
-            },
-          }));
-        }
-        setSequence(parsed);
-        if (parsed.notes.length === 0) {
-          showNotification(`Warning: "${file.name}" was loaded but contains no MIDI note events.`, 5000);
-        } else {
-          showNotification(`✓ Loaded "${file.name}" (${parsed.notes.length} notes) into piano roll.`, 3500);
-        }
+        commitLoadedSequence(parsed, file.name, {
+          libraryMetaKey: scannedItem ? getLibraryFileKey(scannedItem) : undefined,
+        });
       } catch (err) {
         showNotification('Could not parse MIDI file: ' + (err as Error).message, 5000);
       }
@@ -1849,16 +1953,21 @@ export const PluginSimulator: React.FC = () => {
     reader.readAsArrayBuffer(file);
   };
 
-  // Drag and Drop from OS (Supports both .mid files and entire folders)
+  /** Shows the drag-and-drop overlay when a user drags files or folders over the window. */
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDraggingFile(true);
   };
 
+  /** Hides the drag-and-drop overlay when the pointer leaves the window. */
   const handleDragLeave = () => {
     setIsDraggingFile(false);
   };
 
+  /**
+   * Handles OS drops onto the plugin surface: recursively indexes dropped
+   * directories via `webkitGetAsEntry`, or immediately loads a single dropped `.mid` file.
+   */
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDraggingFile(false);
@@ -1934,12 +2043,7 @@ export const PluginSimulator: React.FC = () => {
       }
 
       if (!isCancelledRef.current) {
-        setScannedFiles((prev) => {
-          if (prev.length === 0) return [...discovered];
-          const existingKeys = new Set(prev.map((p) => `${p.relativePath}::${p.sizeBytes}`));
-          const deduped = discovered.filter((d) => !existingKeys.has(`${d.relativePath}::${d.sizeBytes}`));
-          return [...prev, ...deduped];
-        });
+        setScannedFiles((prev) => mergeScannedFiles(prev, discovered));
         setIsScanning(false);
         setVisibleLibraryCount(50);
         if (discovered.length > 0) {
@@ -1961,27 +2065,6 @@ export const PluginSimulator: React.FC = () => {
       loadMidiFromFile(file);
     }
   };
-
-  // Export MIDI to .mid File
-  const exportMidiFile = useCallback(() => {
-    const data = serializeMidiFile(
-      sequence,
-      params.transpose,
-      params.velocityScale,
-      params.velocityOffset,
-      sequence.bpm * params.speedMultiplier
-    );
-
-    const blob = new Blob([data.buffer as ArrayBuffer], { type: 'audio/midi' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${sequence.name}_Transposed_${params.transpose >= 0 ? '+' : ''}${params.transpose}.mid`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }, [sequence, params]);
 
   const timeSigNum = sequence.timeSigNumerator || 4;
   const timeSigDen = sequence.timeSigDenominator || 4;
@@ -2165,21 +2248,15 @@ export const PluginSimulator: React.FC = () => {
                   </optgroup>
                 )}
 
-                {PRESET_PACKS.map((pack) => {
-                  const packItems = PRESET_SEQUENCES.map((p, idx) => ({ p, idx })).filter(
-                    ({ p }) => p.pack === pack.name
-                  );
-                  if (packItems.length === 0) return null;
-                  return (
-                    <optgroup key={pack.name} label={`📦 ${pack.name} (${packItems.length})`}>
-                      {packItems.map(({ p, idx }) => (
-                        <option key={`preset_${idx}`} value={`preset_${idx}`} className="bg-[#121418] text-neutral-200">
-                          {p.name}
-                        </option>
-                      ))}
-                    </optgroup>
-                  );
-                })}
+                {PRESET_PACK_GROUPS.map((group) => (
+                  <optgroup key={group.name} label={`📦 ${group.name} (${group.items.length})`}>
+                    {group.items.map(({ p, idx }) => (
+                      <option key={`preset_${idx}`} value={`preset_${idx}`} className="bg-[#121418] text-neutral-200">
+                        {p.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
               </select>
             </div>
 
@@ -2304,6 +2381,8 @@ export const PluginSimulator: React.FC = () => {
               );
             }}
             onMouseDown={(e) => {
+              // In native JUCE mode, intercept mousedown to initiate an OS-level file drag
+              // (`performExternalDragDropOfFiles`) once the pointer moves >= 2px or leaves the button.
               if (!isJuceNative() || e.button !== 0) return;
               e.preventDefault();
               wasMidiDraggedRef.current = false;
@@ -2312,26 +2391,7 @@ export const PluginSimulator: React.FC = () => {
               const startY = e.clientY;
               let dragged = false;
 
-              const exportSeq: MidiSequence = params.arpEnabled
-                ? {
-                    ...sequence,
-                    notes: arpeggiateNotes(sequence.notes, sequence.totalLengthPpq, {
-                      mode: params.arpMode,
-                      rate: params.arpRate,
-                      octaves: params.arpOctaves,
-                      gate: params.arpGate,
-                    }),
-                  }
-                : sequence;
-
-              const midiBytes = serializeMidiFile(
-                exportSeq,
-                params.transpose,
-                params.velocityScale,
-                params.velocityOffset,
-                sequence.bpm * params.speedMultiplier
-              );
-              const safeName = `${sequence.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'MidiLens_Clip'}.mid`;
+              const { bytes: midiBytes, safeName } = buildExportMidiData(sequence, params);
               const base64Payload = uint8ArrayToBase64(midiBytes);
 
               const triggerNativeDrag = () => {
@@ -2373,25 +2433,8 @@ export const PluginSimulator: React.FC = () => {
             }}
             draggable={!isJuceNative()}
             onDragStart={(e) => {
-              const exportSeq: MidiSequence = params.arpEnabled
-                ? {
-                    ...sequence,
-                    notes: arpeggiateNotes(sequence.notes, sequence.totalLengthPpq, {
-                      mode: params.arpMode,
-                      rate: params.arpRate,
-                      octaves: params.arpOctaves,
-                      gate: params.arpGate,
-                    }),
-                  }
-                : sequence;
-              const midiBytes = serializeMidiFile(
-                exportSeq,
-                params.transpose,
-                params.velocityScale,
-                params.velocityOffset,
-                sequence.bpm * params.speedMultiplier
-              );
-              const safeName = `${sequence.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'MidiLens_Clip'}.mid`;
+              // Browser fallback: attach a temporary Blob URL via Chrome's DownloadURL drag payload.
+              const { bytes: midiBytes, safeName } = buildExportMidiData(sequence, params);
               const blob = new Blob([midiBytes.buffer as ArrayBuffer], { type: 'audio/midi' });
               const blobUrl = URL.createObjectURL(blob);
               e.dataTransfer.setData('text/plain', safeName);

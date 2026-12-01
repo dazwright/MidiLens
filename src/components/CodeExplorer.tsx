@@ -1,54 +1,44 @@
+/**
+ * @file CodeExplorer.tsx
+ * @description In-app source browser for inspecting the bundled native JUCE
+ * C++/Obj-C++ plugin project files and downloading the complete ready-to-build
+ * Xcode/CMake archive (`MidiLens_JUCE_Project.zip`).
+ */
 import React, { useState } from 'react';
-import { JUCE_CODE_FILES } from '../codeFiles';
+import { JUCE_CODE_FILES, downloadJuceProjectZip } from '../codeFiles';
 import { CodeFileEntry } from '../types';
-import JSZip from 'jszip';
 import {
   FileCode,
   Download,
   Copy,
   Check,
   FolderTree,
-  ExternalLink,
-  Cpu,
-  Layers,
   Sparkles,
 } from 'lucide-react';
 
+/**
+ * Split-pane source viewer displaying all embedded JUCE project files grouped
+ * by category, with copy-to-clipboard and full ZIP export actions.
+ */
 export const CodeExplorer: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<CodeFileEntry>(JUCE_CODE_FILES[0]);
   const [copied, setCopied] = useState(false);
   const [isZipping, setIsZipping] = useState(false);
   const [zipError, setZipError] = useState<string | null>(null);
 
+  /** Copies the currently viewed file's raw source text to the clipboard. */
   const handleCopy = () => {
     navigator.clipboard.writeText(selectedFile.content);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
+  /** Packages all JUCE source files and embedded WebUI assets into a ZIP download. */
   const handleDownloadZip = async () => {
     setIsZipping(true);
     setZipError(null);
     try {
-      const zip = new JSZip();
-      const folder = zip.folder('MidiLens_JUCE_Project');
-
-      for (const f of JUCE_CODE_FILES) {
-        const isExec = f.path.endsWith('.sh') || f.path.endsWith('.command');
-        folder?.file(f.path, f.content, {
-          unixPermissions: isExec ? 0o755 : 0o644,
-        });
-      }
-
-      const content = await zip.generateAsync({ type: 'blob', platform: 'UNIX' });
-      const url = URL.createObjectURL(content);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'MidiLens_JUCE_Project.zip';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      await downloadJuceProjectZip();
     } catch (err) {
       setZipError('ZIP export failed: ' + (err as Error).message);
     } finally {
@@ -56,6 +46,7 @@ export const CodeExplorer: React.FC = () => {
     }
   };
 
+  // Deduplicated sidebar section headings preserving file declaration order.
   const categories = Array.from(new Set(JUCE_CODE_FILES.map((f) => f.category)));
 
   return (

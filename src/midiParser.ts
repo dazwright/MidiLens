@@ -1,6 +1,14 @@
-import { MidiNote, MidiSequence } from './types';
+/**
+ * @file midiParser.ts
+ * @description Standard MIDI File (SMF) binary parser (`parseMidiFile`), Type 0 / Type 1
+ * binary encoder (`serializeMidiFile`), shared export pipeline (`buildExportMidiData`),
+ * and the built-in library of 32 factory MIDI groove sequences (`PRESET_SEQUENCES`).
+ */
 
-// Preset MIDI patterns for instant auditioning across distinct keys, genres, and voicings
+import { MidiNote, MidiSequence, PluginParameters } from './types';
+import { arpeggiateNotes } from './arpUtils';
+
+/** Built-in factory MIDI patterns across genres for instant auditioning without external files. */
 export const PRESET_SEQUENCES: MidiSequence[] = [
   {
     name: 'Neo-Soul Silk Chords (C Minor)',
@@ -1402,7 +1410,10 @@ export const PRESET_SEQUENCES: MidiSequence[] = [
 ];
 
 /**
- * Parses binary ArrayBuffer of a .mid file into MidiSequence
+ * Parses a binary Standard MIDI File (`.mid`, including RIFF-wrapped `.rmi`) `ArrayBuffer`
+ * into an editable `MidiSequence`. Handles running status, multi-track merging, tempo/meter
+ * meta events, re-triggered notes on the same pitch, unclosed trailing notes, and strips
+ * empty leading bars from DAW region exports so notes start cleanly in Bar 1.
  */
 export function parseMidiFile(arrayBuffer: ArrayBuffer, fileName: string): MidiSequence {
   const data = new DataView(arrayBuffer);
@@ -1696,11 +1707,9 @@ export function parseMidiFile(arrayBuffer: ArrayBuffer, fileName: string): MidiS
   };
 }
 
-/**
- * Serializes sequence with transpose, velocity scale/offset, and tempo to .mid binary
- */
+/** Configuration options accepted by `serializeMidiFile()`. */
 export interface MidiExportConfig {
-  format?: 0 | 1; // 0 = Type 0 (Single Track), 1 = Type 1 (Multi-Track)
+  format?: 0 | 1; // 0 = Type 0 (Single Track), 1 = Type 1 (Multi-Track with Conductor Track)
   transpose?: number;
   velocityScale?: number;
   velocityOffset?: number;
@@ -1709,7 +1718,9 @@ export interface MidiExportConfig {
 }
 
 /**
- * Serializes sequence with transpose, velocity scale/offset, and tempo to .mid binary (Type 0 or Type 1)
+ * Serializes a `MidiSequence` into Standard MIDI File (`.mid`) binary bytes at 960 TPQN,
+ * baking in transposition, velocity scaling/offset, tempo, and time-signature meta events.
+ * Supports both legacy positional arguments and an options object (`MidiExportConfig`).
  */
 export function serializeMidiFile(
   sequence: MidiSequence,
@@ -1800,6 +1811,22 @@ export function serializeMidiFile(
     return events;
   };
 
+  const appendEncodedNoteEvents = (target: number[]) => {
+    const rawEvents = prepareNoteEvents();
+    let lastTick = 0;
+    for (const ev of rawEvents) {
+      const delta = Math.max(0, ev.tick - lastTick);
+      lastTick = ev.tick;
+
+      appendBytes(target, encodeVarLength(delta));
+      const status = (ev.type === 'on' ? 0x90 : 0x80) | ((ev.channel - 1) & 0x0f);
+      target.push(status, ev.pitch, ev.velocity);
+    }
+
+    appendBytes(target, encodeVarLength(ticksPerQuarter));
+    target.push(0xff, 0x2f, 0x00);
+  };
+
   const mpqn = Math.round(60000000 / Math.max(20, exportBpm));
   const denPow = Math.round(Math.log2(sequence.timeSigDenominator || 4));
 
@@ -1816,20 +1843,7 @@ export function serializeMidiFile(
     appendBytes(trackBytes, encodeMetaText(0x03, customTrackName));
     appendBytes(trackBytes, [0x00, 0xff, 0x51, 0x03, (mpqn >> 16) & 0xff, (mpqn >> 8) & 0xff, mpqn & 0xff]);
     appendBytes(trackBytes, [0x00, 0xff, 0x58, 0x04, sequence.timeSigNumerator || 4, denPow, 24, 8]);
-
-    const rawEvents = prepareNoteEvents();
-    let lastTick = 0;
-    for (const ev of rawEvents) {
-      const delta = Math.max(0, ev.tick - lastTick);
-      lastTick = ev.tick;
-
-      appendBytes(trackBytes, encodeVarLength(delta));
-      const status = (ev.type === 'on' ? 0x90 : 0x80) | ((ev.channel - 1) & 0x0f);
-      trackBytes.push(status, ev.pitch, ev.velocity);
-    }
-
-    appendBytes(trackBytes, encodeVarLength(ticksPerQuarter));
-    trackBytes.push(0xff, 0x2f, 0x00);
+    appendEncodedNoteEvents(trackBytes);
 
     // Track Chunk 'MTrk'
     bytes.push(0x4d, 0x54, 0x72, 0x6b);
@@ -1857,20 +1871,7 @@ export function serializeMidiFile(
     // Track 1: Notes Track
     const notesTrackBytes: number[] = [];
     appendBytes(notesTrackBytes, encodeMetaText(0x03, customTrackName));
-
-    const rawEvents = prepareNoteEvents();
-    let lastTick = 0;
-    for (const ev of rawEvents) {
-      const delta = Math.max(0, ev.tick - lastTick);
-      lastTick = ev.tick;
-
-      appendBytes(notesTrackBytes, encodeVarLength(delta));
-      const status = (ev.type === 'on' ? 0x90 : 0x80) | ((ev.channel - 1) & 0x0f);
-      notesTrackBytes.push(status, ev.pitch, ev.velocity);
-    }
-
-    appendBytes(notesTrackBytes, encodeVarLength(ticksPerQuarter));
-    notesTrackBytes.push(0xff, 0x2f, 0x00);
+    appendEncodedNoteEvents(notesTrackBytes);
 
     bytes.push(0x4d, 0x54, 0x72, 0x6b);
     writeUint32(notesTrackBytes.length);
@@ -1878,4 +1879,50 @@ export function serializeMidiFile(
   }
 
   return new Uint8Array(bytes);
+}
+
+/**
+ * Shared MIDI export builder used by both DAW drag-and-drop and the Export MIDI modal.
+ * Optionally bakes active arpeggiator output, transposition, velocity transforms, and
+ * speed multiplier into a serialized `.mid` byte array paired with a filesystem-safe filename.
+ */
+export function buildExportMidiData(
+  sequence: MidiSequence,
+  params: PluginParameters,
+  options?: {
+    format?: 0 | 1;
+    includeTranspose?: boolean;
+    includeVelocity?: boolean;
+    includeArp?: boolean;
+    includeSpeedMultiplier?: boolean;
+  }
+): { bytes: Uint8Array; safeName: string } {
+  const bakeArp = options?.includeArp ?? params.arpEnabled;
+  const exportSeq: MidiSequence = bakeArp
+    ? {
+        ...sequence,
+        notes: arpeggiateNotes(sequence.notes, sequence.totalLengthPpq, {
+          mode: params.arpMode,
+          rate: params.arpRate,
+          octaves: params.arpOctaves,
+          gate: params.arpGate,
+        }),
+      }
+    : sequence;
+
+  const includeTranspose = options?.includeTranspose ?? true;
+  const includeVelocity = options?.includeVelocity ?? true;
+  const includeSpeed = options?.includeSpeedMultiplier ?? true;
+
+  const bytes = serializeMidiFile(exportSeq, {
+    format: options?.format ?? 0,
+    transpose: includeTranspose ? params.transpose : 0,
+    velocityScale: includeVelocity ? params.velocityScale : 1.0,
+    velocityOffset: includeVelocity ? params.velocityOffset : 0,
+    bpm: includeSpeed ? sequence.bpm * params.speedMultiplier : sequence.bpm,
+    trackName: sequence.name,
+  });
+
+  const safeName = `${(sequence.name || 'MidiLens_Clip').replace(/[^a-zA-Z0-9_-]/g, '_') || 'MidiLens_Clip'}.mid`;
+  return { bytes, safeName };
 }

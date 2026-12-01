@@ -1,7 +1,14 @@
+/**
+ * @file presetManager.ts
+ * @description Factory preset catalog (32 presets grouped into 7 genre packs), user preset
+ * creation, defensive JSON/localStorage sanitization, and preset import/export serialization.
+ */
+
 import { ScaleType, QuantizeGrid, MidiSequence, MidiNote } from './types';
 import { PRESET_SEQUENCES } from './midiParser';
 import { SCALE_DEFINITIONS, QUANTIZE_GRID_DIVISIONS } from './scaleUtils';
 
+/** Scale, quantization, humanization, and playback settings captured inside a preset. */
 export interface PresetSettings {
   scaleRoot: number;
   scaleType: ScaleType;
@@ -18,11 +25,13 @@ export interface PresetSettings {
   velocityOffset: number; // -64 to +64
 }
 
+/** Display metadata for a genre pack shown in the Preset Drawer and quick-select dropdown. */
 export interface PresetPackInfo {
   name: string;
   description: string;
 }
 
+/** Curated factory preset packs used to organize built-in grooves and settings. */
 export const PRESET_PACKS: PresetPackInfo[] = [
   { name: 'Soul, Jazz & Gospel', description: 'Extended 9th/11th/13th voicings, chromatic passing chords & velvet R&B keys' },
   { name: 'Hip-Hop, Trap & Drill', description: 'Swung boom bap chops, dark bells, G-Funk leads & haunting UK drill pianos' },
@@ -33,6 +42,7 @@ export const PRESET_PACKS: PresetPackInfo[] = [
   { name: 'World & Latin Groove', description: 'Andalusian flamenco, E Dorian funk, Afrobeats, bossa nova & dembow plucks' },
 ];
 
+/** Complete MidiLens preset pairing settings with an optional factory or user MIDI groove. */
 export interface MidiLensPreset {
   id: string;
   name: string;
@@ -46,6 +56,7 @@ export interface MidiLensPreset {
   sequence?: MidiSequence;
 }
 
+/** Neutral baseline settings used on startup and as fallbacks when sanitizing imported presets. */
 export const DEFAULT_PRESET_SETTINGS: PresetSettings = {
   scaleRoot: 0, // C
   scaleType: 'minor',
@@ -742,10 +753,12 @@ const FAVORITES_STORAGE_KEY = 'midilens_favorite_presets_v1';
 
 const VALID_CATEGORIES = new Set(['Factory', 'User', 'Genre', 'Groove']);
 
+/** Clamps a finite numeric value to `[min, max]`, returning `fallback` for invalid/non-finite inputs. */
 function clampNum(val: unknown, min: number, max: number, fallback: number): number {
   return typeof val === 'number' && Number.isFinite(val) ? Math.min(max, Math.max(min, val)) : fallback;
 }
 
+/** Validates and clamps untrusted preset settings loaded from localStorage or imported JSON. */
 function sanitizePresetSettings(raw: unknown): PresetSettings {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const scaleType =
@@ -774,6 +787,7 @@ function sanitizePresetSettings(raw: unknown): PresetSettings {
   };
 }
 
+/** Validates and bounds an optional MIDI sequence embedded inside a saved/imported preset. */
 function sanitizePresetSequence(raw: unknown): MidiSequence | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
@@ -805,6 +819,7 @@ function sanitizePresetSequence(raw: unknown): MidiSequence | undefined {
   };
 }
 
+/** Reads and sanitizes user-saved presets from `localStorage` (capped at 250 entries). */
 export function loadUserPresets(): MidiLensPreset[] {
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
@@ -832,6 +847,7 @@ export function loadUserPresets(): MidiLensPreset[] {
   }
 }
 
+/** Persists up to 250 user presets to `localStorage`, silently ignoring storage-quota errors. */
 export function saveUserPresets(presets: MidiLensPreset[]) {
   try {
     localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(presets.slice(0, 250)));
@@ -840,6 +856,7 @@ export function saveUserPresets(presets: MidiLensPreset[]) {
   }
 }
 
+/** Loads the set of favourited preset IDs from `localStorage`. */
 export function loadFavoriteIds(): Set<string> {
   try {
     const raw = localStorage.getItem(FAVORITES_STORAGE_KEY);
@@ -852,6 +869,7 @@ export function loadFavoriteIds(): Set<string> {
   }
 }
 
+/** Persists up to 500 favourited preset IDs to `localStorage`. */
 export function saveFavoriteIds(favorites: Set<string>) {
   try {
     localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(Array.from(favorites).slice(0, 500)));
@@ -860,6 +878,7 @@ export function saveFavoriteIds(favorites: Set<string>) {
   }
 }
 
+/** Constructs a new user preset object with a unique timestamped ID and cloned settings. */
 export function createNewUserPreset(
   name: string,
   category: 'User' | 'Genre' | 'Groove',
@@ -879,10 +898,15 @@ export function createNewUserPreset(
   };
 }
 
+/** Serializes a preset array into pretty-printed JSON for download/backup. */
 export function exportPresetsToJson(presets: MidiLensPreset[]): string {
   return JSON.stringify(presets, null, 2);
 }
 
+/**
+ * Parses and sanitizes an imported preset bank JSON string (up to 2 MB and 200 presets),
+ * assigning fresh user IDs and validating all numeric ranges.
+ */
 export function importPresetsFromJson(jsonStr: string): MidiLensPreset[] {
   if (jsonStr.length > 2 * 1024 * 1024) {
     throw new Error('Preset file exceeds 2 MB limit');

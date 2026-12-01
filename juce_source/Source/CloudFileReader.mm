@@ -1,3 +1,8 @@
+/**
+ * @file CloudFileReader.mm
+ * @brief Objective-C++ implementation of macOS File Provider hydration and
+ * native AppKit `NSDraggingSession` MIDI clip dragging to external DAW tracks.
+ */
 #include "CloudFileReader.h"
 
 #if defined(__APPLE__)
@@ -7,6 +12,7 @@
 #include <thread>
 #include <chrono>
 
+// Fallback definition for macOS APFS dataless cloud placeholder flag when building on older SDKs.
 #ifndef SF_DATALESS
 #define SF_DATALESS 0x40000000
 #endif
@@ -16,6 +22,7 @@ namespace MidiPreviewer
 
 namespace
 {
+    /** Checks the BSD `SF_DATALESS` inode flag to determine if a path is an un-downloaded cloud stub. */
     bool isDatalessPlaceholder(const char* utf8Path)
     {
         if (utf8Path == nullptr)
@@ -26,6 +33,7 @@ namespace
         return false;
     }
 
+    /** Reads `url` through `NSFileCoordinator`, which transparently requests macOS File Provider hydration. */
     NSData* readViaFileCoordinator(NSURL* url, NSError** outCoordError, NSError** outReadError)
     {
         __block NSData* resultData = nil;
@@ -48,6 +56,10 @@ namespace
     }
 } // namespace
 
+/**
+ * Triggers cloud download and polls `NSFileCoordinator` until `file` hydrates
+ * or `timeoutMs` elapses, falling back to a direct JUCE file read before reporting an error.
+ */
 CloudFileReadResult readFileWithCloudHydration(const juce::File& file, int timeoutMs)
 {
     CloudFileReadResult result;
@@ -140,6 +152,7 @@ CloudFileReadResult readFileWithCloudHydration(const juce::File& file, int timeo
 
 } // namespace MidiPreviewer
 
+/** Minimal `NSDraggingSource` delegate advertising `NSDragOperationCopy` for exported `.mid` clips. */
 @interface MidiLensDragSource : NSObject <NSDraggingSource>
 @end
 
@@ -156,6 +169,10 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context
 namespace MidiPreviewer
 {
 
+/**
+ * Builds a rendered drag badge image, synthesizes a valid `NSEventTypeLeftMouseDragged`
+ * if the WebView's current event is stale, and begins an AppKit drag session for `midiFile`.
+ */
 bool startExternalMidiFileDrag(void* nativeViewHandle, const juce::File& midiFile)
 {
     if (nativeViewHandle == nullptr || !midiFile.existsAsFile())

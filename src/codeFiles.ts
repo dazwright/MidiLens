@@ -1,30 +1,28 @@
+/**
+ * @file codeFiles.ts
+ * @description Manifest of all native JUCE 8 C++, CMake, macOS installer, CI, and compiled
+ * WebUI source files displayed in the Code Explorer and packaged into the downloadable ZIP.
+ * Loaded lazily on demand so the main browser simulator never retains raw file strings in RAM.
+ */
+
 import { CodeFileEntry } from './types';
 
 // Native C++ JUCE 8 DSP & Host Bridge Sources
-import pianoRollH from '../juce_source/Source/PianoRollComponent.h?raw';
-import pianoRollCpp from '../juce_source/Source/PianoRollComponent.cpp?raw';
 import processorH from '../juce_source/Source/PluginProcessor.h?raw';
 import processorCpp from '../juce_source/Source/PluginProcessor.cpp?raw';
 import editorH from '../juce_source/Source/PluginEditor.h?raw';
 import editorCpp from '../juce_source/Source/PluginEditor.cpp?raw';
-import keyDetectorH from '../juce_source/Source/KeyDetector.h?raw';
-import keyDetectorCpp from '../juce_source/Source/KeyDetector.cpp?raw';
 import lockFreeFifoH from '../juce_source/Source/LockFreeMidiFifo.h?raw';
-import exporterH from '../juce_source/Source/MidiFileExporter.h?raw';
-import exporterCpp from '../juce_source/Source/MidiFileExporter.cpp?raw';
 import cmakeLists from '../juce_source/CMakeLists.txt?raw';
 import readmeMd from '../juce_source/README.md?raw';
 import githubWorkflowYml from '../juce_source/.github/workflows/build.yml?raw';
 import installLocalAuSh from '../juce_source/install_local_au.sh?raw';
 import installAuCommand from '../juce_source/install_au.command?raw';
-import arpEngineH from '../juce_source/Source/ArpEngine.h?raw';
-import midiLensLookAndFeelH from '../juce_source/Source/MidiLensLookAndFeel.h?raw';
 import cloudFileReaderH from '../juce_source/Source/CloudFileReader.h?raw';
 import cloudFileReaderMm from '../juce_source/Source/CloudFileReader.mm?raw';
 
 // Pre-compiled Offline JUCE 8 WebUI Assets (Embedded into BinaryData via CMake)
 import webUiIndexHtml from '../juce_source/WebUI/index.html?raw';
-import webUiAppCss from '../juce_source/WebUI/app.css?raw';
 import webUiAppJs from '../juce_source/WebUI/app.js?raw';
 import webUiIconSvg from '../juce_source/WebUI/icon.svg?raw';
 
@@ -50,16 +48,8 @@ export const JUCE_CODE_FILES: CodeFileEntry[] = [
     path: 'WebUI/index.html',
     language: 'html',
     category: 'GUI Canvas',
-    description: 'Sandbox-safe offline HTML shell with zero external CDN/font dependencies and inlined Tailwind v4 stylesheet for Logic Pro AUHostingService.',
+    description: 'Sandbox-safe offline HTML shell with zero external CDN/font dependencies and single-copy inlined Tailwind v4 stylesheet for Logic Pro AUHostingService.',
     content: webUiIndexHtml,
-  },
-  {
-    filename: 'app.css',
-    path: 'WebUI/app.css',
-    language: 'css',
-    category: 'GUI Canvas',
-    description: 'Pre-compiled Tailwind v4 + hardware studio rack stylesheet embedded into WebUIData BinaryData.',
-    content: webUiAppCss,
   },
   {
     filename: 'app.js',
@@ -98,7 +88,7 @@ export const JUCE_CODE_FILES: CodeFileEntry[] = [
     path: 'CMakeLists.txt',
     language: 'cmake',
     category: 'Configuration',
-    description: 'Universal CMake setup for AU MIDI FX (Logic Pro), VST3, JUCE 8.0.4 WebBrowserComponent, WebKit linkage, and MidiLensWebUIData BinaryData.',
+    description: 'Universal CMake setup for AU MIDI FX (Logic Pro), VST3, Standalone, JUCE 8.0.4 WebBrowserComponent, WebKit linkage, and MidiLensWebUIData BinaryData.',
     content: cmakeLists,
   },
   {
@@ -122,7 +112,7 @@ export const JUCE_CODE_FILES: CodeFileEntry[] = [
     path: 'Source/PluginProcessor.cpp',
     language: 'cpp',
     category: 'Processor DSP',
-    description: 'Implementation of sample-accurate MIDI FX engine, DAW key-signature & transport telemetry, recursive folder scanner, and APVTS.',
+    description: 'Implementation of sample-accurate MIDI FX engine, DAW key-signature & transport telemetry, recursive folder scanner, streaming JSON library store, and APVTS.',
     content: processorCpp,
   },
   {
@@ -132,70 +122,6 @@ export const JUCE_CODE_FILES: CodeFileEntry[] = [
     category: 'Processor DSP',
     description: 'Header for lock-free command FIFO and immutable sequence snapshot structs.',
     content: lockFreeFifoH,
-  },
-  {
-    filename: 'ArpEngine.h',
-    path: 'Source/ArpEngine.h',
-    language: 'cpp',
-    category: 'Processor DSP',
-    description: 'Arpeggiator engine generating Up, Down, Up/Down, Random, and Chord sequences across 1-4 octaves.',
-    content: arpEngineH,
-  },
-  {
-    filename: 'KeyDetector.h',
-    path: 'Source/KeyDetector.h',
-    language: 'cpp',
-    category: 'Analysis DSP',
-    description: 'Header for Krumhansl-Schmuckler pitch class profile accumulator and Pearson correlation key identifier.',
-    content: keyDetectorH,
-  },
-  {
-    filename: 'KeyDetector.cpp',
-    path: 'Source/KeyDetector.cpp',
-    language: 'cpp',
-    category: 'Analysis DSP',
-    description: 'Krumhansl-Schmuckler algorithm implementation with velocity/duration weighted accumulation.',
-    content: keyDetectorCpp,
-  },
-  {
-    filename: 'PianoRollComponent.h',
-    path: 'Source/PianoRollComponent.h',
-    language: 'cpp',
-    category: 'GUI Canvas',
-    description: 'MusicalScale pitch-snapping helper definitions used by PluginProcessor DSP.',
-    content: pianoRollH,
-  },
-  {
-    filename: 'PianoRollComponent.cpp',
-    path: 'Source/PianoRollComponent.cpp',
-    language: 'cpp',
-    category: 'GUI Canvas',
-    description: 'Scale interval pitch-snapping implementation.',
-    content: pianoRollCpp,
-  },
-  {
-    filename: 'MidiLensLookAndFeel.h',
-    path: 'Source/MidiLensLookAndFeel.h',
-    language: 'cpp',
-    category: 'GUI Canvas',
-    description: 'Optional fallback JUCE LookAndFeel header.',
-    content: midiLensLookAndFeelH,
-  },
-  {
-    filename: 'MidiFileExporter.h',
-    path: 'Source/MidiFileExporter.h',
-    language: 'cpp',
-    category: 'Export / I/O',
-    description: 'Header for temporary .mid file serialization and DAW track drag-and-drop export.',
-    content: exporterH,
-  },
-  {
-    filename: 'MidiFileExporter.cpp',
-    path: 'Source/MidiFileExporter.cpp',
-    language: 'cpp',
-    category: 'Export / I/O',
-    description: 'Implementation of MIDI file serialization with tempo events, velocity scaling, and note transposition.',
-    content: exporterCpp,
   },
   {
     filename: 'CloudFileReader.h',
@@ -222,3 +148,32 @@ export const JUCE_CODE_FILES: CodeFileEntry[] = [
     content: readmeMd,
   },
 ];
+
+/**
+ * Dynamically loads JSZip, packages every entry in `JUCE_CODE_FILES` into a single
+ * `MidiLens_JUCE_Project.zip` archive (preserving Unix +x permissions on `.sh`/`.command` scripts),
+ * and triggers a browser download.
+ */
+export async function downloadJuceProjectZip(): Promise<void> {
+  const { default: JSZip } = await import('jszip');
+  const zip = new JSZip();
+  const folder = zip.folder('MidiLens_JUCE_Project');
+
+  for (const f of JUCE_CODE_FILES) {
+    const isExec = f.path.endsWith('.sh') || f.path.endsWith('.command');
+    folder?.file(f.path, f.content, {
+      unixPermissions: isExec ? 0o755 : 0o644,
+    });
+  }
+
+  const content = await zip.generateAsync({ type: 'blob', platform: 'UNIX' });
+  const url = URL.createObjectURL(content);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'MidiLens_JUCE_Project.zip';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+

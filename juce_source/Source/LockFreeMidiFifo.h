@@ -1,3 +1,9 @@
+/**
+ * @file LockFreeMidiFifo.h
+ * @brief Real-time-safe data structures shared between the JUCE message thread
+ * and the audio callback thread (`processBlock`): immutable sequence snapshots,
+ * transport/audition command messages, and a lock-free SPSC ring buffer.
+ */
 #pragma once
 
 #include <juce_core/juce_core.h>
@@ -34,10 +40,6 @@ struct SequenceSnapshot
     int timeSigNumerator { 4 };
     int timeSigDenominator { 4 };
     juce::String sequenceName;
-    juce::String detectedKeyName;
-    int detectedRootPitch { 0 }; // 0 = C, 1 = C#, etc.
-    bool detectedIsMinor { false };
-    float keyConfidence { 0.0f };
 };
 
 /**
@@ -66,6 +68,8 @@ struct AudioCommand
 
 /**
  * Lock-free Single-Producer Single-Consumer FIFO for real-time commands.
+ * Backed by `juce::AbstractFifo` and a fixed-size stack `std::array` so pushing
+ * and popping never allocate memory or acquire locks.
  */
 template <typename T, size_t Capacity = 64>
 class LockFreeCommandQueue
@@ -73,6 +77,7 @@ class LockFreeCommandQueue
 public:
     LockFreeCommandQueue() : fifo(static_cast<int>(Capacity)) {}
 
+    /** Enqueues a single item from the producer (GUI) thread. Returns false if full. */
     bool push(const T& item)
     {
         int start1, size1, start2, size2;
@@ -90,6 +95,7 @@ public:
         return true;
     }
 
+    /** Dequeues the next item on the consumer (audio) thread. Returns false if empty. */
     bool pop(T& result)
     {
         int start1, size1, start2, size2;
@@ -107,6 +113,7 @@ public:
         return true;
     }
 
+    /** Resets read/write indices (only safe when neither thread is actively accessing the queue). */
     void clear()
     {
         fifo.reset();

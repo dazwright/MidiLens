@@ -1,5 +1,15 @@
+/**
+ * @file arpUtils.ts
+ * @description Non-destructive MIDI arpeggiator engine used for real-time audition playback,
+ * C++ plugin sync, destructive "Bake to Roll", and MIDI file export.
+ */
+
 import { MidiNote, ArpMode, ArpRate, ArpOctaves } from './types';
 
+/**
+ * Converts a musical arpeggiator step division label (e.g. '1/16', '1/8T')
+ * into its step duration in PPQ (quarter notes).
+ */
 export function getArpRatePpq(rate: ArpRate): number {
   switch (rate) {
     case '1/4':
@@ -19,6 +29,12 @@ export function getArpRatePpq(rate: ArpRate): number {
   }
 }
 
+/**
+ * Transforms a sequence of MIDI notes into an arpeggiated (or strummed chord) note list.
+ * Notes starting within 0.2 PPQ of each other are grouped into simultaneous chord slices,
+ * expanded across `params.octaves`, ordered by `params.mode`, and stepped across each slice's
+ * duration using `params.rate` and `params.gate`.
+ */
 export function arpeggiateNotes(
   notes: MidiNote[],
   totalLengthPpq: number,
@@ -36,25 +52,25 @@ export function arpeggiateNotes(
   const gateRatio = Math.min(1.0, Math.max(0.1, params.gate));
   const noteDuration = stepPpq * gateRatio;
 
-  // Group notes into time windows / chord slices (0.25 PPQ window tolerance)
+  // Group sorted notes into chord slices in O(N) (0.2 PPQ onset window tolerance)
   const timeSlices: { startPpq: number; endPpq: number; notes: MidiNote[] }[] = [];
   const sortedNotes = [...notes].sort((a, b) => a.startPpq - b.startPpq);
 
-  for (const note of sortedNotes) {
-    let slice = timeSlices.find((s) => Math.abs(s.startPpq - note.startPpq) < 0.2);
-    if (!slice) {
-      // Find duration of slice based on longest note starting at this time
-      const notesAtTime = sortedNotes.filter((n) => Math.abs(n.startPpq - note.startPpq) < 0.2);
-      const maxDur = Math.max(...notesAtTime.map((n) => n.durationPpq));
-      slice = {
+  for (let i = 0; i < sortedNotes.length; i++) {
+    const note = sortedNotes[i];
+    const lastSlice = timeSlices.length > 0 ? timeSlices[timeSlices.length - 1] : null;
+    if (lastSlice && note.startPpq - lastSlice.startPpq < 0.2) {
+      lastSlice.notes.push(note);
+      const candidateEnd = Math.min(totalLengthPpq, lastSlice.startPpq + Math.max(stepPpq, note.durationPpq));
+      if (candidateEnd > lastSlice.endPpq) {
+        lastSlice.endPpq = candidateEnd;
+      }
+    } else {
+      timeSlices.push({
         startPpq: note.startPpq,
-        endPpq: Math.min(totalLengthPpq, note.startPpq + Math.max(stepPpq, maxDur)),
-        notes: [],
-      };
-      timeSlices.push(slice);
-    }
-    if (!slice.notes.some((n) => n.id === note.id)) {
-      slice.notes.push(note);
+        endPpq: Math.min(totalLengthPpq, note.startPpq + Math.max(stepPpq, note.durationPpq)),
+        notes: [note],
+      });
     }
   }
 
