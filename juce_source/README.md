@@ -157,39 +157,35 @@ Your DAW (Cubase, Ableton Live, FL Studio, Studio One, Reaper, Bitwig) will auto
 
 ## 6. Creating Distributable Installers (.pkg for macOS & .exe for Windows)
 
+Both installers include Daz Corp branding assets in `installer/`:
+- **macOS (`installer/distribution.xml`, `welcome.html`, `macos_background.png`, `daz_corp_logo.png`)**
+- **Windows (`installer/installer.iss`, `daz_corp_wizard_large.bmp`, `daz_corp_wizard_small.bmp`, `daz_corp_setup.ico`)**
+
 ### macOS Installer (`.pkg`) using native `pkgbuild` / `productbuild`
 ```bash
-# Prepare staging directory
-mkdir -p pkg_root/Library/Audio/Plug-Ins/Components
-mkdir -p pkg_root/Library/Audio/Plug-Ins/VST3
+mkdir -p stage_au stage_vst3 stage_app pkgs pkg_resources
+cp -R "build/MidiPreviewer_artefacts/Release/AU/MidiLens.component" stage_au/
+cp -R "build/MidiPreviewer_artefacts/Release/VST3/MidiLens.vst3" stage_vst3/
+cp -R "build/MidiPreviewer_artefacts/Release/Standalone/MidiLens.app" stage_app/
 
-cp -R "build/MidiPreviewer_artefacts/Release/AU/MidiLens.component" pkg_root/Library/Audio/Plug-Ins/Components/
-cp -R "build/MidiPreviewer_artefacts/Release/VST3/MidiLens.vst3" pkg_root/Library/Audio/Plug-Ins/VST3/
+pkgbuild --root stage_au --identifier com.dazcorp.midilens.au.pkg --version 1.0.0 --install-location "/Library/Audio/Plug-Ins/Components" pkgs/MidiLens-AU.pkg
+pkgbuild --root stage_vst3 --identifier com.dazcorp.midilens.vst3.pkg --version 1.0.0 --install-location "/Library/Audio/Plug-Ins/VST3" pkgs/MidiLens-VST3.pkg
+pkgbuild --root stage_app --identifier com.dazcorp.midilens.app.pkg --version 1.0.0 --install-location "/Applications" pkgs/MidiLens-App.pkg
 
-# Build installable .pkg installer
-pkgbuild --root pkg_root \
-         --identifier com.dazcorp.midilens.pkg \
-         --version 1.0.0 \
-         --install-location / \
-         MidiLens-macOS-Installer.pkg
+cp installer/macos_background.png installer/daz_corp_logo.png installer/welcome.html pkg_resources/
+
+productbuild --distribution installer/distribution.xml \
+             --resources pkg_resources \
+             --package-path pkgs \
+             MidiLens-macOS-Universal.pkg
 ```
 
 ### Windows Installer (`.exe`) using Inno Setup
-Create a simple `installer.iss` script:
-```inno
-[Setup]
-AppName=MidiLens
-AppVersion=1.0.0
-DefaultDirName={commoncf}\VST3\MidiLens.vst3
-DisableDirPage=yes
-OutputBaseFilename=MidiLens-Windows-Installer
-Compression=lzma
-SolidCompression=yes
-
-[Files]
-Source: "build\MidiPreviewer_artefacts\Release\VST3\MidiLens.vst3\*"; DestDir: "{commoncf}\VST3\MidiLens.vst3"; Flags: recursesubdirs createallsubdirs
+Compile the included Daz Corp branded `installer/installer.iss` script:
+```powershell
+iscc.exe installer\installer.iss
+# Output: MidiLens-Windows-Installer.exe
 ```
-Compile with `iscc.exe installer.iss` to produce `MidiLens-Windows-Installer.exe`.
 
 ---
 

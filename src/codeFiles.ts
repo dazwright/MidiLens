@@ -26,6 +26,25 @@ import webUiIndexHtml from '../juce_source/WebUI/index.html?raw';
 import webUiAppJs from '../juce_source/WebUI/app.js?raw';
 import webUiIconSvg from '../juce_source/WebUI/icon.svg?raw';
 
+// Branded macOS (.pkg) & Windows (Inno Setup .exe) Installer Scripts & Daz Corp Logo Assets
+import installerDistributionXml from '../juce_source/installer/distribution.xml?raw';
+import installerWelcomeHtml from '../juce_source/installer/welcome.html?raw';
+import installerWindowsIss from '../juce_source/installer/installer.iss?raw';
+import installerDazLogoPngUrl from '../juce_source/installer/daz_corp_logo.png?url';
+import installerMacBgPngUrl from '../juce_source/installer/macos_background.png?url';
+import installerWinLargeBmpUrl from '../juce_source/installer/daz_corp_wizard_large.bmp?url';
+import installerWinSmallBmpUrl from '../juce_source/installer/daz_corp_wizard_small.bmp?url';
+import installerWinIconIcoUrl from '../juce_source/installer/daz_corp_setup.ico?url';
+
+/** Binary Daz Corp logo assets packaged into the `installer/` directory of the downloadable JUCE ZIP. */
+const INSTALLER_BINARY_ASSETS: { path: string; url: string }[] = [
+  { path: 'installer/daz_corp_logo.png', url: installerDazLogoPngUrl },
+  { path: 'installer/macos_background.png', url: installerMacBgPngUrl },
+  { path: 'installer/daz_corp_wizard_large.bmp', url: installerWinLargeBmpUrl },
+  { path: 'installer/daz_corp_wizard_small.bmp', url: installerWinSmallBmpUrl },
+  { path: 'installer/daz_corp_setup.ico', url: installerWinIconIcoUrl },
+];
+
 export const JUCE_CODE_FILES: CodeFileEntry[] = [
   {
     filename: 'PluginEditor.h',
@@ -84,6 +103,30 @@ export const JUCE_CODE_FILES: CodeFileEntry[] = [
     content: installLocalAuSh,
   },
   {
+    filename: 'distribution.xml',
+    path: 'installer/distribution.xml',
+    language: 'xml',
+    category: 'Install Script',
+    description: 'macOS productbuild Distribution XML incorporating the Daz Corp sidebar logo (Light & Dark Mode) and branded Welcome screen.',
+    content: installerDistributionXml,
+  },
+  {
+    filename: 'welcome.html',
+    path: 'installer/welcome.html',
+    language: 'html',
+    category: 'Install Script',
+    description: 'macOS .pkg Installer Welcome screen displaying the Daz Corp logo and selectable AU, VST3, and Standalone components.',
+    content: installerWelcomeHtml,
+  },
+  {
+    filename: 'installer.iss',
+    path: 'installer/installer.iss',
+    language: 'ini',
+    category: 'Install Script',
+    description: 'Windows Inno Setup 6 installer script branded with Daz Corp wizard banners (164x314 & 55x58 BMP) and multi-size .ico setup icon.',
+    content: installerWindowsIss,
+  },
+  {
     filename: 'CMakeLists.txt',
     path: 'CMakeLists.txt',
     language: 'cmake',
@@ -96,7 +139,7 @@ export const JUCE_CODE_FILES: CodeFileEntry[] = [
     path: '.github/workflows/build.yml',
     language: 'yaml',
     category: 'Configuration',
-    description: 'Automated GitHub Actions CI/CD workflow that compiles and packages macOS .pkg and Windows VST3 in the cloud.',
+    description: 'Automated GitHub Actions CI/CD workflow that compiles and packages Daz Corp branded macOS .pkg and Windows .exe installers in the cloud.',
     content: githubWorkflowYml,
   },
   {
@@ -165,6 +208,17 @@ export async function downloadJuceProjectZip(): Promise<void> {
       unixPermissions: isExec ? 0o755 : 0o644,
     });
   }
+
+  // Bundle binary Daz Corp logo assets (PNG, BMP, ICO) for macOS .pkg and Windows Inno Setup installers
+  await Promise.all(
+    INSTALLER_BINARY_ASSETS.map(async (asset) => {
+      const res = await fetch(asset.url);
+      if (res.ok) {
+        const buffer = await res.arrayBuffer();
+        folder?.file(asset.path, buffer, { unixPermissions: 0o644 });
+      }
+    }),
+  );
 
   const content = await zip.generateAsync({ type: 'blob', platform: 'UNIX' });
   const url = URL.createObjectURL(content);

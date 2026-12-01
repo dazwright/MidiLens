@@ -45,6 +45,33 @@ jobs:
       - name: Compile VST3 & Standalone
         run: cmake --build build --config Release --target MidiPreviewer_VST3 MidiPreviewer_Standalone
 
+      - name: Build Branded Windows Installer (.exe) with Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $iscc = $defaultIscc
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = $defaultIscc
+            }
+          }
+          $installerScript = if (Test-Path "juce_source\installer\installer.iss") {
+            "juce_source\installer\installer.iss"
+          } else {
+            "installer\installer.iss"
+          }
+          $buildDir = Join-Path "${{ github.workspace }}" "build\MidiPreviewer_artefacts\Release"
+          & $iscc "/DBuildDir=$buildDir" "/DOutputDir=${{ github.workspace }}" $installerScript
+
+      - name: Upload Windows Installer (.exe)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MidiLens-Windows-Installer
+          path: MidiLens-Windows-Installer.exe
+
       - name: Package Windows VST3 & Standalone ZIP
         shell: pwsh
         run: |
@@ -52,8 +79,11 @@ jobs:
           Copy-Item -Recurse -Force "build\MidiPreviewer_artefacts\Release\VST3\MidiLens.vst3" "dist_win\"
           Copy-Item -Force "build\MidiPreviewer_artefacts\Release\Standalone\MidiLens.exe" "dist_win\"
           @"
-          MidiLens for Windows x64
-          ========================
+          MidiLens for Windows x64 (Daz Corp)
+          ===================================
+          Recommended: Run MidiLens-Windows-Installer.exe for automated setup.
+
+          Manual portable installation:
           1. Copy MidiLens.vst3 into:
              C:\Program Files\Common Files\VST3\
           2. Run MidiLens.exe anywhere for the Standalone app.
@@ -61,7 +91,7 @@ jobs:
           "@ | Set-Content -Path "dist_win\INSTALL-WINDOWS.txt" -Encoding UTF8
           Compress-Archive -Path "dist_win\*" -DestinationPath "MidiLens-Windows-x64.zip" -Force
 
-      - name: Upload Windows Build Artifact
+      - name: Upload Windows Portable ZIP
         uses: actions/upload-artifact@v4
         with:
           name: MidiLens-Windows-x64

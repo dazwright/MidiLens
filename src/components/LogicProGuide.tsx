@@ -166,7 +166,7 @@ export const LogicProGuide: React.FC = () => {
                 onClick={() =>
                   copyCommand(
                     'win4',
-                    `iscc.exe installer.iss`
+                    `iscc.exe installer\\installer.iss`
                   )
                 }
                 className="text-xs font-mono text-zinc-400 hover:text-white flex items-center gap-1"
@@ -176,10 +176,10 @@ export const LogicProGuide: React.FC = () => {
               </button>
             </div>
             <p className="text-xs text-zinc-400">
-              Compiles an Inno Setup script into a standalone self-contained installer for end-users.
+              Compiles the Daz Corp branded Inno Setup script (wizard banners &amp; icon included) into a standalone Windows installer.
             </p>
             <div className="p-3 bg-zinc-950 font-mono text-xs rounded-lg border border-zinc-800 text-amber-300 overflow-x-auto">
-              <pre>{`iscc.exe installer.iss\n# Output: MidiLens-Windows-Installer.exe`}</pre>
+              <pre>{`iscc.exe installer\\installer.iss\n# Output: MidiLens-Windows-Installer.exe`}</pre>
             </div>
           </div>
         </div>
